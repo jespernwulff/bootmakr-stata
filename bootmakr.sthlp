@@ -54,7 +54,8 @@ Program mode
 {syntab:Bootstrap}
 {synopt:{opt reps(#)}}number of bootstrap replications; default is {cmd:reps(1000)}{p_end}
 {synopt:{opt seed(#)}}random-number seed{p_end}
-{synopt:{opth cluster(varname)}}variable identifying resampling clusters{p_end}
+{synopt:{opth cluster(varlist)}}variable identifying resampling clusters; two variables for two-way clustering{p_end}
+{synopt:{opt twowaycrit(normal|t)}}new: reference distribution of the two-way test; default is {cmd:twowaycrit(normal)}{p_end}
 {synopt:{opth idcluster(varname)}}variable for new cluster IDs in bootstrap samples{p_end}
 {synopt:{opth strata(varname)}}variable identifying strata{p_end}
 {synopt:{opt dots(#)}}display a dot every {it:#} replications; {cmd:0} = no dots{p_end}
@@ -202,17 +203,29 @@ is 1000.
 {opt seed(#)} sets the random-number seed for reproducibility.
 
 {phang}
-{opth cluster(varname)} specifies a variable identifying clusters for
-cluster bootstrap resampling. Clustering in two dimensions, which the R
-package offers, is not available in Stata.
+{opth cluster(varlist)} specifies a variable identifying clusters for
+cluster bootstrap resampling. New: with two variables, for example
+{cmd:cluster(firm year)}, the two-way cluster bootstrap of the R package is
+used; see {help bootmakr##twoway:Two-way clustering}. More than two
+variables are not allowed.
+
+{phang}
+{opt twowaycrit(normal|t)} (new) chooses the reference distribution of the
+test with two cluster variables. The default {cmd:normal} uses the normal
+distribution for the interval, the p-value, the robustness value and the
+breakdown kd. {cmd:t} uses a t distribution with min(G, H) - 1 degrees of
+freedom, G and H being the numbers of clusters of the two variables; it
+needs at least two clusters in each. With one cluster variable or none the
+option is ignored.
 
 {phang}
 {opth idcluster(varname)} creates a new variable containing unique
-cluster identifiers in the bootstrap samples.
+cluster identifiers in the bootstrap samples. Not available with two cluster
+variables.
 
 {phang}
 {opth strata(varname)} specifies a variable identifying strata for
-stratified bootstrap resampling.
+stratified bootstrap resampling. Not available with two cluster variables.
 
 {phang}
 {opt dots(#)} requests that a dot be displayed every {it:#} replications
@@ -576,11 +589,106 @@ same robustness value and the same breakdown kd. The conventional breakdown
 kd uses a t critical value with one degree of freedom fewer than the fit in
 both, as the interval of {cmd:sensemakr} for Stata does; the interval that
 {cmd:sensemakr} for R prints takes the degrees of freedom of the fit and
-reaches zero at a {cmd:kd} that differs in the sixth or seventh digit. Two
-differences remain. Two-way clustering is available in R only. And the
-percentile of the bootstrap interval is Stata's in Stata and R's default in
-R, so the two programs give slightly different limits for the same
-replications.
+reaches zero at a {cmd:kd} that differs in the sixth or seventh digit. One
+difference remains with one cluster variable or none: the percentile of the
+bootstrap interval is Stata's in Stata and R's default in R, so the two
+programs give slightly different limits for the same replications. Two-way
+clustering is available in both; what differs there is listed under
+{help bootmakr##twoway:Two-way clustering}.
+
+
+{marker twoway}{...}
+{title:Two-way clustering (new)}
+
+{pstd}
+With two variables in {opt cluster()} the standard errors allow for
+dependence within the clusters of each. The procedure is the two-way cluster
+bootstrap of the R package, built on the variance combination of Cameron,
+Gelbach, and Miller (2011). Three bootstrap runs of {opt reps()}
+replications each are made: one resampling the clusters of the first
+variable (G), one those of the second (H), and one those of their
+intersection (GH), the groups of observations that share both values. Each
+run gives a variance of the adjusted estimate, and the three are combined:
+
+{p 8 8 2}
+V = V_G + V_H - V_GH,  SE = sqrt(V).
+
+{pstd}
+The interval is the estimate plus and minus a critical value times SE, and
+the p-value is that of the ratio of estimate to SE, both from the normal
+distribution or, with {cmd:twowaycrit(t)}, from a t distribution with
+min(G, H) - 1 degrees of freedom. The table is headed "Normal-approx" or
+"t-approx" where it says "Percentile" with one cluster variable. A variance
+is computed only from a run with at least 10 replications that have an
+adjusted estimate.
+
+{pstd}
+{bf:A negative variance.} V can be negative in small samples. It is then
+replaced by the larger of V_G and V_H, which is conservative, a warning is
+shown, and {cmd:r(var_neg_fix)} is 1.
+
+{pstd}
+{bf:Robustness value and breakdown kd.} Both are the smallest strength, or
+the smallest {cmd:kd}, at which the two-way test stops rejecting, with the
+three variances recomputed at every strength from the stored replications. A
+grid locates the first crossing (201 points for the robustness value, 401
+for the breakdown kd) and bisection refines it. The counts
+{cmd:r(rv_n_used)}, {cmd:r(kd_n_used)} and {cmd:r(kd_n_reps)} refer to the
+run that has fewest. The "benchmark fixed" standard error, {cmd:fixbenchmark},
+{cmd:contour()} and {cmd:converge()} use the same combination of three
+variances; the histogram of {cmd:converge()} shows the intersection run.
+
+{pstd}
+{bf:Closed form.} In the comparison of standard errors the closed form is
+the two-way CR1 standard error: the CR1 variance with the first cluster
+variable plus that with the second minus that with the intersection, each
+with Stata's correction. If this is not positive the closed form is left
+empty and the ratio of robust to conventional is not shown. Wainstein and
+Hazlett (2026) give the closed form for one cluster variable; its use with
+two is an extension made here, as in the R package.
+
+{pstd}
+{bf:The seed.} {opt seed()} is set once, before the first run. The three
+runs then follow one another without the seed being set again, in the order
+first variable, second variable, intersection, so a call with a given seed
+is reproducible. The first run is the run a call with the first variable
+alone in {opt cluster()} and the same seed would make.
+
+{pstd}
+{bf:The sample.} An observation with a missing value in either cluster
+variable is left out of the regression and of all three runs.
+
+{pstd}
+{bf:Saved replications.} {opt saving()} writes one file with the three runs
+below one another, in double precision: {cmd:bm_dim} is 1, 2 or 3 for the
+run (first variable, second variable, intersection) and {cmd:bm_rep} numbers
+the replications within the run. The other variables are those described
+under {opt saving()}.
+
+{pstd}
+{bf:What is available.} Weights, {opt semiweights()}, {opt wprogram()},
+{opt fixbenchmark}, {opt contour()}, {opt converge()}, {opt plot}, several
+{cmd:kd} and both kinds of benchmark work with two cluster variables. Not
+available, and refused with an error: {opt strata()}, {opt idcluster()},
+{opt program()}, and a column of {opt boundsindex()} other than 5. A few
+clusters in a dimension give a warning below 10.
+
+{pstd}
+{bf:Differences from the R package.} The method is the same, and R's
+functions applied to the replications saved by Stata return the table, the
+robustness value and the breakdown kd of Stata. Six points differ. (1) The
+random numbers are Stata's, so the same seed does not give R's replications.
+(2) An observation with a missing value in a cluster variable is left out
+altogether; R keeps it in the regression and only never draws it in the run
+of that variable. (3) Where R refines a crossing with its root finder, Stata
+uses bisection; the results agree to many digits. (4) The table with two
+cluster variables is computed from the replications in double precision,
+while the table with one cluster variable or none rests on replications
+rounded to single precision, as in version 1.2.0. (5) A cluster variable
+with a single cluster is refused, because Stata's {cmd:bootstrap} cannot
+resample one cluster; R stops in that case only with the t reference
+distribution. (6) {opt idcluster()} and {opt program()} exist in Stata only
+and are not available with two cluster variables.
 
 
 {marker secompare}{...}
@@ -608,8 +716,9 @@ on the conventional OLS standard error.
 {bf:Closed form}: the closed form of Wainstein and Hazlett (2026): the
 robust standard error of the original fit multiplied by sqrt((1 - R2yz.dx)
 / (1 - R2dz.x)), with one more regressor in its finite-sample correction.
-The robust standard error is HC1 without {opt cluster()} and CR1 with it;
-strata are ignored. These are Stata's {cmd:vce(robust)} and
+The robust standard error is HC1 without {opt cluster()}, CR1 with one
+cluster variable and two-way CR1 with two (see
+{help bootmakr##twoway:Two-way clustering}); strata are ignored. These are Stata's {cmd:vce(robust)} and
 {cmd:vce(cluster)}: the variance is multiplied by n / (n - k) for HC1 and by
 G / (G - 1) * (n - 1) / (n - k) for CR1, with n the number of observations
 with a positive weight, G the number of clusters and k the number of
@@ -721,7 +830,11 @@ warning, because survey weights cannot be told apart from estimated ones.
 {synopt:{cmd:r(N)}}number of observations (with weights: those with a positive weight){p_end}
 {synopt:{cmd:r(N_reps)}}number of bootstrap replications{p_end}
 {synopt:{cmd:r(N_successful)}}number of replications in which every bound was computed{p_end}
-{synopt:{cmd:r(N_clust)}}number of clusters (if {cmd:cluster()} specified){p_end}
+{synopt:{cmd:r(N_clust)}}number of clusters (if {cmd:cluster()} specified with one variable){p_end}
+{synopt:{cmd:r(N_clust1)}, {cmd:r(N_clust2)}, {cmd:r(N_clust12)}}new, two cluster variables: clusters of the first, of the second, of the intersection{p_end}
+{synopt:{cmd:r(N_fail)}}new, two cluster variables: failed replications, summed over the three runs{p_end}
+{synopt:{cmd:r(var_neg_fix)}}new, two cluster variables: 1 if V_G + V_H - V_GH was negative for a row and replaced{p_end}
+{synopt:{cmd:r(crit_df)}}new, {cmd:twowaycrit(t)}: degrees of freedom, min(G, H) - 1{p_end}
 {synopt:{cmd:r(estimate)}}point estimate (first {cmd:kd} value){p_end}
 {synopt:{cmd:r(se)}}bootstrap standard error{p_end}
 {synopt:{cmd:r(ci_lower)}}lower bound of percentile CI{p_end}
@@ -756,7 +869,9 @@ warning, because survey weights cannot be told apart from estimated ones.
 
 {p2col 5 25 29 2: Macros (new)}{p_end}
 {synopt:{cmd:r(breakdown_benchmark)}}benchmark the table and the breakdown kd refer to{p_end}
-{synopt:{cmd:r(robust_type)}}{cmd:HC1} or {cmd:CR1 by} {it:clustervar}{p_end}
+{synopt:{cmd:r(robust_type)}}{cmd:HC1}, {cmd:CR1 by} {it:clustervar} or {cmd:two-way CR1 by} {it:clustervar1} {cmd:and} {it:clustervar2}{p_end}
+{synopt:{cmd:r(method)}}new, two cluster variables: {cmd:cgm_twoway}{p_end}
+{synopt:{cmd:r(twoway_crit)}}new, two cluster variables: {cmd:normal} or {cmd:t}{p_end}
 
 {p2col 5 25 29 2: Scalars (convergence, if {cmd:converge()} specified)}{p_end}
 {synopt:{cmd:r(conv_se_mean)}}mean SE across replication counts{p_end}
@@ -774,7 +889,9 @@ warning, because survey weights cannot be told apart from estimated ones.
 {synopt:{cmd:r(boot_sd)}}standard deviation of bootstrap distribution{p_end}
 
 {p2col 5 25 29 2: Matrices}{p_end}
-{synopt:{cmd:r(ci_percentile)}}percentile CI bounds (2 x {it:k} matrix){p_end}
+{synopt:{cmd:r(ci_percentile)}}percentile CI bounds (2 x {it:k} matrix); not with two cluster variables{p_end}
+{synopt:{cmd:r(ci_twoway)}}new, two cluster variables: CI bounds (2 x {it:k} matrix){p_end}
+{synopt:{cmd:r(twoway)}}new, two cluster variables: one row per {cmd:kd}, with columns: se, ci_lower, ci_upper, pvalue, var_G, var_H, var_GH, var_neg_fix, N_G, N_H, N_GH (replications behind each variance){p_end}
 {synopt:{cmd:r(results)}}results matrix with columns: estimate, se, ci_lower, ci_upper, pvalue, N_ok (if multiple {cmd:kd} values); N_ok is the number of successful replications behind that row{p_end}
 {synopt:{cmd:r(benchmark_strength)}}implied strength of the omitted variable, one row per {cmd:kd}, with columns: kd, ky, r2dz_x, r2yz_dx, r_dz_x, r_yz_dx, r_yz_x, impact{p_end}
 {synopt:{cmd:r(se_compare)}}new: standard errors of the adjusted estimate, one row per {cmd:kd}, with columns: kd, bootstrap, bootstrap_fixed, conventional, robust{p_end}
@@ -810,6 +927,10 @@ the current folder.{p_end}
 {pstd}Convergence diagnostics{p_end}
 {phang2}{cmd:. bootmakr y x c, treat(x) benchmark(c) cluster(firm) reps(5000) seed(123)}{p_end}
 {phang2}{cmd:     converge(minreps(500) stepsize(500))}{p_end}
+
+{pstd}Two-way clustering by firm and year; then with a t reference distribution{p_end}
+{phang2}{cmd:. bootmakr y x c, treat(x) benchmark(c) cluster(firm year) seed(123)}{p_end}
+{phang2}{cmd:. bootmakr y x c, treat(x) benchmark(c) cluster(firm year) seed(123) twowaycrit(t)}{p_end}
 
 {pstd}Saving the bootstrap draws{p_end}
 {phang2}{cmd:. bootmakr y x c, treat(x) benchmark(c) cluster(firm) seed(123) saving(draws)}{p_end}
@@ -847,6 +968,12 @@ the current folder.{p_end}
 Acedanski, J. 2026.
 Robustness values with sandwich standard errors.
 Working paper, SSRN 7639842.
+{p_end}
+
+{phang}
+Cameron, A. C., J. B. Gelbach, and D. L. Miller. 2011.
+Robust inference with multiway clustering.
+{it:Journal of Business & Economic Statistics} 29(2): 238-249.
 {p_end}
 
 {phang}

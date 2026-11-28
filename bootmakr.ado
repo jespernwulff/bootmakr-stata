@@ -41,7 +41,7 @@ program define bootmakr, rclass
             PROGram(string) ///
             [REPs(integer 1000)] ///
             [seed(integer -1)] ///
-            [cluster(varname)] ///
+            [cluster(varlist)] ///
             [idcluster(varname)] ///
             [strata(varname)] ///
             [dots(integer 0)] ///
@@ -70,7 +70,7 @@ program define bootmakr, rclass
             treat(varname fv ts) ///
             [REPs(integer 1000)] ///
             [seed(integer -1)] ///
-            [cluster(varname)] ///
+            [cluster(varlist)] ///
             [idcluster(varname)] ///
             [strata(varname)] ///
             [dots(integer 0)] ///
@@ -95,7 +95,8 @@ program define bootmakr, rclass
             [FIXBenchmark] ///
             [CONTour(string)] ///
             [SEMIweights(varlist numeric)] ///
-            [WPROGram(string asis)]
+            [WPROGram(string asis)] ///
+            [TWOWAYCrit(string)]
     }
 
     // Warn about sensemakr-specific options that are ignored in program() mode
@@ -165,6 +166,56 @@ program define bootmakr, rclass
     // In standard mode the benchmark the table refers to is known (it is
     // worked out below, from the rows of e(bounds))
     local tablebench = !`program_mode'
+
+    // ------------------------------------------------------------------
+    // Two cluster variables: the two-way cluster bootstrap of the R package
+    // (Cameron, Gelbach and Miller 2011). Three bootstrap runs, resampling
+    // the clusters of the first variable, of the second, and of their
+    // intersection, give three variances of the adjusted estimate, combined
+    // as V = V_G + V_H - V_GH. With one cluster variable or none nothing
+    // below changes.
+    // ------------------------------------------------------------------
+    local n_clu : word count `cluster'
+    if `n_clu' > 2 {
+        display as error "cluster() takes one or two variables"
+        exit 198
+    }
+    local twoway = (`n_clu' == 2)
+    local tw_t = 0
+    local tw_df = .
+    local tw_negfix = 0
+    if "`twowaycrit'" != "" {
+        if !inlist("`twowaycrit'", "normal", "t") {
+            display as error "twowaycrit() must be normal or t"
+            exit 198
+        }
+        if !`twoway' {
+            display as text "Note: twowaycrit() applies with two cluster variables only and is ignored."
+        }
+        else {
+            local tw_t = ("`twowaycrit'" == "t")
+        }
+    }
+    if `twoway' {
+        if `program_mode' {
+            display as error "two cluster variables are not available with program()"
+            exit 198
+        }
+        if "`strata'" != "" {
+            display as error "strata() is not supported with two-way clustering"
+            exit 198
+        }
+        if "`idcluster'" != "" {
+            display as error "idcluster() is not available with two cluster variables"
+            exit 198
+        }
+        local clu1 : word 1 of `cluster'
+        local clu2 : word 2 of `cluster'
+        if "`clu1'" == "`clu2'" {
+            display as error "cluster(): the two variables must differ"
+            exit 198
+        }
+    }
 
     // alpha as the user gave it. The line below turns the default 0.05 into
     // 1 - level/100, which is not the same double (0.05000000000000004 for
@@ -381,6 +432,10 @@ program define bootmakr, rclass
         display as error "with weights or fixbenchmark the column of boundsindex() must be 5 (the adjusted estimate)"
         exit 198
     }
+    if `twoway' & `idx2' != 5 {
+        display as error "with two cluster variables the column of boundsindex() must be 5 (the adjusted estimate)"
+        exit 198
+    }
 
     // Mark sample and weights (standard mode only)
     if !`program_mode' {
@@ -435,6 +490,44 @@ program define bootmakr, rclass
         local wgt [`weight'`exp']
     }
 
+    // Two-way: one estimation sample for the three runs (a row with a
+    // missing value in either cluster variable is out of all of them), the
+    // number of clusters in each dimension, and the degrees of freedom of
+    // the t reference distribution. All of this comes before the seed is
+    // set and draws no random numbers.
+    if `twoway' {
+        markout `touse' `clu1' `clu2', strok
+        _bm_nclust `clu1', touse(`touse')
+        local tw_G = r(n)
+        _bm_nclust `clu2', touse(`touse')
+        local tw_H = r(n)
+        _bm_nclust `clu1' `clu2', touse(`touse')
+        local tw_GH = r(n)
+        if `tw_t' {
+            local tw_df = min(`tw_G', `tw_H') - 1
+            if `tw_df' < 1 {
+                display as error "twowaycrit(t) needs at least two clusters in each dimension"
+                exit 198
+            }
+        }
+        // Stata's bootstrap cannot resample a single cluster (it stops with
+        // return code 460), so one cluster in a dimension is refused here
+        // whatever the reference distribution
+        if `tw_G' < 2 | `tw_H' < 2 {
+            display as error "two cluster variables: each needs at least two clusters"
+            exit 198
+        }
+        forvalues d = 1/2 {
+            local tw_n = cond(`d' == 1, `tw_G', `tw_H')
+            if `tw_n' < 10 {
+                display as text "Warning: cluster dimension " as result "`clu`d''" as text " has only " ///
+                    as result `tw_n' as text " unique value(s). The cluster bootstrap"
+                display as text "         on this dimension may give unreliable SEs (rule of thumb: 30+ clusters;"
+                display as text "         <10 is clearly small)."
+            }
+        }
+    }
+
     // (the seed is set immediately before the bootstrap call, below)
 
     // Build bootstrap expressions for multiple kd values
@@ -471,6 +564,19 @@ program define bootmakr, rclass
         local bsopts "`bsopts' notable noheader"
         if `dots' == 0 {
             local bsopts "`bsopts' nodots"
+        }
+    }
+
+    // Two-way: the options of each of the three runs (cluster and file are
+    // added per run)
+    local bsopts0 "reps(`reps') level(`=(1-`alpha')*100')"
+    if `dots' > 0 {
+        local bsopts0 "`bsopts0' dots(`dots')"
+    }
+    if "`verbose'" == "" {
+        local bsopts0 "`bsopts0' notable noheader"
+        if `dots' == 0 {
+            local bsopts0 "`bsopts0' nodots"
         }
     }
 
@@ -843,15 +949,85 @@ program define bootmakr, rclass
     if `program_mode' {
         bootstrap `bs_exp' `wgt', `bsopts': `smcmd'
     }
+    else if `twoway' {
+        // Three runs, one after the other, from the one seed set above:
+        // clusters of the first variable, of the second, of the
+        // intersection. Nothing between them draws random numbers.
+        forvalues d = 1/3 {
+            if `d' == 1 {
+                local tw_cl "`clu1'"
+                local tw_lab "cluster: `clu1'"
+            }
+            else if `d' == 2 {
+                local tw_cl "`clu2'"
+                local tw_lab "cluster: `clu2'"
+            }
+            else {
+                local tw_cl "`clu1' `clu2'"
+                local tw_lab "intersection (`clu1' x `clu2')"
+            }
+            tempfile twf`d'
+            if "`verbose'" != "" | `dots' > 0 {
+                display as text "[`d'/3] `tw_lab'"
+            }
+            bootstrap `bs_exp' `bs_extra', `bsopts0' cl(`tw_cl') saving(`twf`d'', double): ///
+                bootmakr_fit `varlist' if `touse', `fitopts'
+            if `d' == 1 {
+                matrix b_orig = e(b)
+                local N = e(N)
+            }
+            local N_clust`d' = e(N_clust)
+        }
+    }
     else {
         bootstrap `bs_exp' `bs_extra', `bsopts': bootmakr_fit `varlist' if `touse', `fitopts'
     }
 
     // Store bootstrap results
-    matrix b_orig = e(b)  // Original point estimate
-    local N = e(N)
-    local N_clust = e(N_clust)  // Number of clusters
-    if `program_mode' {
+    if !`twoway' {
+        matrix b_orig = e(b)  // Original point estimate
+        local N = e(N)
+        local N_clust = e(N_clust)  // Number of clusters
+    }
+    if `twoway' {
+        // The three sets of replications in one file, in double precision:
+        // bm_dim says which run a row comes from, bm_rep is its number
+        // within the run. Failed replications are summed over the runs; the
+        // number of replications reported is that of the run with fewest.
+        if `weighted' {
+            local N = `o_npos'
+        }
+        local allok "1"
+        forvalues i = 1/`n_kd' {
+            local allok "`allok' & !missing(bound`i'_bs_1)"
+        }
+        local N_misreps = 0
+        local N_reps = .
+        preserve
+        tempfile bsproc twstack
+        forvalues d = 1/3 {
+            quietly use `twf`d'', clear
+            quietly generate byte bm_dim = `d'
+            quietly generate long bm_rep = _n
+            quietly count if `allok'
+            local N_misreps = `N_misreps' + _N - r(N)
+            local N_reps = min(`N_reps', r(N))
+            if `d' > 1 {
+                quietly append using `twstack'
+            }
+            quietly save `twstack', replace
+        }
+        sort bm_dim bm_rep
+        label variable bm_dim "bootstrap run: 1 `clu1', 2 `clu2', 3 intersection"
+        label variable bm_rep "replication within the run"
+        quietly save `bsproc'
+        if "`saving'" != "" {
+            quietly save "`saving'", replace
+        }
+        restore
+        local N_successful = `N_reps'
+    }
+    else if `program_mode' {
         matrix ci_percentile = e(ci_percentile)
         local N_reps = e(N_reps)
         local N_misreps = e(N_misreps)
@@ -883,7 +1059,38 @@ program define bootmakr, rclass
         restore
     }
 
+    // Two-way: standard error, interval and p-value of each kd from the
+    // three variances (bm_tw_table, below)
+    tempname twm
+    if `twoway' {
+        preserve
+        quietly use `bsproc', clear
+        mata: bm_tw_table(`n_kd', "b_orig", `alpha_c', `tw_df', "`twm'")
+        restore
+        matrix colnames `twm' = se ci_lower ci_upper pvalue var_G var_H var_GH var_neg_fix N_G N_H N_GH
+        matrix ci_twoway = J(2, `n_kd', .)
+        matrix rownames ci_twoway = ll ul
+        forvalues i = 1/`n_kd' {
+            local obs_coef`i' = b_orig[1, `i']
+            local se_boot`i'  = el(`twm', `i', 1)
+            local ci_lower`i' = el(`twm', `i', 2)
+            local ci_upper`i' = el(`twm', `i', 3)
+            local pvalue`i'   = el(`twm', `i', 4)
+            local N_ok`i' = min(el(`twm', `i', 9), el(`twm', `i', 10), el(`twm', `i', 11))
+            matrix ci_twoway[1, `i'] = `ci_lower`i''
+            matrix ci_twoway[2, `i'] = `ci_upper`i''
+            if el(`twm', `i', 8) == 1 {
+                local tw_negfix = 1
+                local tw_k : word `i' of `kd'
+                display as text "Warning: two-way variance estimate negative for kd = `tw_k' (V_G + V_H - V_GH = " ///
+                    as result %9.0g el(`twm', `i', 5) + el(`twm', `i', 6) - el(`twm', `i', 7) as text ")."
+                display as text "         Falling back to max(V_G, V_H) (conservative)."
+            }
+        }
+    }
+
     // Compute p-values and SE from bootstrap samples for each kd
+    if !`twoway' {
     preserve
     quietly use `bsproc', clear
 
@@ -928,6 +1135,7 @@ program define bootmakr, rclass
         local ci_upper`i' = ci_percentile[2, `i']
         local obs_coef`i' = b_orig[1, `i']
     }
+    }
 
     // ------------------------------------------------------------------
     // Robustness value, breakdown kd, standard errors side by side and the
@@ -953,7 +1161,12 @@ program define bootmakr, rclass
         local hassemi = ("`semivar'" != "")
         preserve
         quietly use `bsproc', clear
-        mata: bm_compute("`o_est' `o_scale' `o_dof' `o_r2d' `o_r2y' `o_r2s'", `alpha_c', `do_bd', `hassemi', "`bfv'", "`nout'", "`sefix'")
+        if `twoway' {
+            mata: bm_compute2("`o_est' `o_scale' `o_dof' `o_r2d' `o_r2y' `o_r2s'", `alpha_c', `do_bd', `hassemi', "`bfv'", "`nout'", "`sefix'", `tw_df')
+        }
+        else {
+            mata: bm_compute("`o_est' `o_scale' `o_dof' `o_r2d' `o_r2y' `o_r2s'", `alpha_c', `do_bd', `hassemi', "`bfv'", "`nout'", "`sefix'")
+        }
         restore
         if `q' != 1 {
             matrix `nout'[1, 1] = .
@@ -972,7 +1185,15 @@ program define bootmakr, rclass
             local wconv "[aweight = `wvar']"
             local wrob  "[pweight = `wvar']"
         }
-        if "`cluster'" != "" {
+        if `twoway' {
+            // two-way CR1 by inclusion and exclusion: the CR1 variances of
+            // the two cluster variables minus that of their intersection;
+            // missing if the result is not positive (as in the R package)
+            local rob_type "two-way CR1 by `clu1' and `clu2'"
+            tempvar twg
+            _bm_group `clu1' `clu2', touse(`touse') generate(`twg')
+        }
+        else if "`cluster'" != "" {
             local vceopt "vce(cluster `cluster')"
             local rob_type "CR1 by `cluster'"
         }
@@ -988,11 +1209,22 @@ program define bootmakr, rclass
             local s_n = e(N)
             local s_k = e(rank)
             local s_df = e(df_r)
-            quietly regress `depvar' `regs' `wrob' if `touse', `vceopt'
-            scalar `se_r' = _se[`treat']
+            if `twoway' {
+                _bm_cr2, cmd(`depvar' `regs' `wrob' if `touse') treat(`treat') c1(`clu1') c2(`clu2') c12(`twg')
+                scalar `se_r' = r(se)
+            }
+            else {
+                quietly regress `depvar' `regs' `wrob' if `touse', `vceopt'
+                scalar `se_r' = _se[`treat']
+            }
         }
-        if _rc == 0 & `se_c' > 0 & `se_c' < . & `se_r' < . {
+        // the ratio of robust to conventional needs the robust standard
+        // error; with two cluster variables the table of standard errors is
+        // shown also when the two-way closed form is not positive
+        local have_rat = 0
+        if _rc == 0 & `se_c' > 0 & `se_c' < . & (`se_r' < . | `twoway') {
             local have_sec = 1
+            local have_rat = (`se_r' < .)
             // one more regressor in the finite-sample correction: the
             // omitted variable, thought of as included
             scalar `kfac' = .
@@ -1037,8 +1269,14 @@ program define bootmakr, rclass
                         capture {
                             quietly regress `depvar' `regs_wo' `wconv' if `touse'
                             scalar `om_wo' = _se[`treat']
-                            quietly regress `depvar' `regs_wo' `wrob' if `touse', `vceopt'
-                            scalar `om_wo' = _se[`treat'] / `om_wo'
+                            if `twoway' {
+                                _bm_cr2, cmd(`depvar' `regs_wo' `wrob' if `touse') treat(`treat') c1(`clu1') c2(`clu2') c12(`twg')
+                                scalar `om_wo' = r(se) / `om_wo'
+                            }
+                            else {
+                                quietly regress `depvar' `regs_wo' `wrob' if `touse', `vceopt'
+                                scalar `om_wo' = _se[`treat'] / `om_wo'
+                            }
                         }
                         if _rc == 0 & `om_wo' < . {
                             matrix `serat'[`j', 1] = `om_wo'
@@ -1086,7 +1324,14 @@ program define bootmakr, rclass
     display as text _col(`=`total_width'-28') "Replications" _col(`=`total_width'-10') "=" _col(`=`total_width'-8') as result %9.0fc `N_reps'
 
     // Add cluster information if clustered with line break
-    if "`cluster'" != "" {
+    if `twoway' {
+        display ""
+        display as text _col(`=`c_pipe'+4') "(Two-way clusters: G = " as result "`clu1'" as text " (" as result `N_clust1' ///
+            as text "), H = " as result "`clu2'" as text " (" as result `N_clust2' as text "),"
+        display as text _col(`=`c_pipe'+4') " intersection GH (" as result `N_clust3' as text "); " ///
+            as result `reps' as text " replications in each of three runs)"
+    }
+    else if "`cluster'" != "" {
         display ""
         display as text _col(`=`c_pipe'+4') "(Replications based on " as result `N_clust' as text " clusters in " as result "`cluster'" as text ")"
     }
@@ -1097,7 +1342,11 @@ program define bootmakr, rclass
     }
 
     display as text "{hline `labwidth'}{c TT}{hline `rhs_width'}"
-    display as text _col(`c_pipe') "{c |}" _col(`=`c_coef'+3') "Observed" _col(`=`c_se'+1') "Bootstrap" _col(`=`c_cil'+6') "Percentile"
+    local ci_head "Percentile"
+    if `twoway' {
+        local ci_head = cond(`tw_t', "t-approx", "Normal-approx")
+    }
+    display as text _col(`c_pipe') "{c |}" _col(`=`c_coef'+3') "Observed" _col(`=`c_se'+1') "Bootstrap" _col(`=`c_cil'+6') "`ci_head'"
     display as text _col(`c_pipe') "{c |}" _col(`=`c_coef'+4') "Coef." _col(`=`c_se'+1') "Std. Err." _col(`=`c_pval'+1') "P-value" ///
         _col(`=`c_cil'+1') "[" as text %2.0f `=(1-`alpha')*100' "% Conf. Interval]"
     display as text "{hline `labwidth'}{c +}{hline `rhs_width'}"
@@ -1126,8 +1375,24 @@ program define bootmakr, rclass
     display as text "{hline `labwidth'}{c BT}{hline `rhs_width'}"
 
     // Note about method
+    if `twoway' {
+        display as text "Note: two-way cluster bootstrap; SE = sqrt(V_G + V_H - V_GH), H0: " as result "`treat'" as text " = 0"
+        if `tw_t' {
+            display as text "      CI = est +/- t*SE and p-value from a t distribution with"
+            display as text "      min(G, H) - 1 = " as result `tw_df' as text " degrees of freedom"
+        }
+        else {
+            display as text "      CI = est +/- z*SE, p = 2*(1 - Phi(|z|))"
+        }
+        if `tw_negfix' {
+            display as text "      V_G + V_H - V_GH was negative for one or more rows; replaced with"
+            display as text "      max(V_G, V_H) (conservative)."
+        }
+    }
+    else {
     display as text "Note: CI is percentile bootstrap confidence interval"
     display as text "      P-value is bootstrap p-value (H0: " as result "`treat'" as text " = 0)"
+    }
 
     // Add note about benchmark, kd and ky levels (standard mode only)
     if !`program_mode' {
@@ -1167,7 +1432,12 @@ program define bootmakr, rclass
     }
 
     // Additional info if there were failed replications
-    if `N_misreps' > 0 {
+    if `N_misreps' > 0 & `twoway' {
+        display as text "Warning: " as result `N_misreps' as text " of " as result 3 * `reps' ///
+            as text " replications failed and were dropped (summed across the"
+        display as text "         three runs)"
+    }
+    else if `N_misreps' > 0 {
         display as text "Warning: " as result `N_misreps' as text " replications failed"
     }
 
@@ -1285,9 +1555,17 @@ program define bootmakr, rclass
             _col(62) as result %9.4f `sm_rv_qa'
         display as text "  Not significant at `pct'%, bootstrap" _col(62) as result %9.4f el(`nout', 1, 1)
         display as text "{hline 78}"
+        if `twoway' {
+            display as text "Note: partial R2 of the omitted variable with the treatment and with the"
+            display as text "      outcome. Bootstrap: smallest strength at which the two-way " ///
+                cond(`tw_t', "t", "z") "-test stops"
+            display as text "      rejecting."
+        }
+        else {
         display as text "Note: partial R2 of the omitted variable with the treatment and with the"
         display as text "      outcome. Bootstrap: smallest strength at which the bootstrap p-value"
         display as text "      reaches alpha."
+        }
         if "`rv_note'" != "" {
             display as text "      `rv_note'"
         }
@@ -1342,6 +1620,15 @@ program define bootmakr, rclass
             if "`strata'" != "" {
                 display as text "      The closed-form robust standard error ignores the strata."
             }
+            if `twoway' {
+                display as text "      Wainstein and Hazlett (2026) give the closed form for one cluster"
+                display as text "      variable; its use with two-way clustering is an extension made here."
+                if !`have_rat' {
+                    display as text "      On these data the two-way closed form is not positive and is not"
+                    display as text "      reported."
+                }
+            }
+          if `have_rat' {
 
             local tlab = abbrev("`treat'", 16)
             display _newline as text "Robust-to-conventional ratio of the standard error of " as result "`tlab'" ///
@@ -1358,6 +1645,7 @@ program define bootmakr, rclass
             display as text "      considered. The change shows how far restoring an observed covariate"
             display as text "      moves the ratio, a yardstick for what an omitted variable might do"
             display as text "      (Acedanski 2026)."
+          }
         }
     }
     else if !`program_mode' {
@@ -1391,7 +1679,14 @@ program define bootmakr, rclass
         local ct_const = 0
         preserve
         quietly use `bsproc', clear
-        mata: bm_contour("`o_est' `o_scale'", "`ct_value'", `ct_lim', `ct_limy', `ct_grid', `ct_p1', `ct_p2')
+        local ct_how "percentile bootstrap"
+        if `twoway' {
+            local ct_how "two-way bootstrap"
+            mata: bm_contour2("`o_est' `o_scale'", "`ct_value'", `ct_lim', `ct_limy', `ct_grid', `alpha_c', `tw_df')
+        }
+        else {
+            mata: bm_contour("`o_est' `o_scale'", "`ct_value'", `ct_lim', `ct_limy', `ct_grid', `ct_p1', `ct_p2')
+        }
         if "`ct_which'" == "" {
             display as text "Note: too few usable replications for a contour plot"
         }
@@ -1401,9 +1696,9 @@ program define bootmakr, rclass
             }
             local ct_ci = round((1 - `alpha_c') * 100)
             if "`ct_which'" == "estimate" local ct_title "Adjusted estimate"
-            if "`ct_which'" == "pvalue"   local ct_title "P-value of the adjusted estimate (percentile bootstrap)"
-            if "`ct_which'" == "lower"    local ct_title "Lower limit of the `ct_ci'% interval (percentile bootstrap)"
-            if "`ct_which'" == "upper"    local ct_title "Upper limit of the `ct_ci'% interval (percentile bootstrap)"
+            if "`ct_which'" == "pvalue"   local ct_title "P-value of the adjusted estimate (`ct_how')"
+            if "`ct_which'" == "lower"    local ct_title "Lower limit of the `ct_ci'% interval (`ct_how')"
+            if "`ct_which'" == "upper"    local ct_title "Upper limit of the `ct_ci'% interval (`ct_how')"
             // where the bootstrap test stops rejecting: all pairs that share
             // the bias factor of the bootstrap robustness value
             local ct_rvline ""
@@ -1543,8 +1838,15 @@ program define bootmakr, rclass
         quietly use `bsproc', clear
 
         // Keep only successful replications
+        if `twoway' {
+            // two-way: the three runs stay as they are; the first reps_i
+            // rows of each run are used, missing ones left out (as in R)
+            local total_reps = `N_ok1'
+        }
+        else {
         quietly keep if !missing(bound1_bs_1)
         local total_reps = _N
+        }
 
         // Set up storage for convergence results
         tempname conv_results
@@ -1560,6 +1862,24 @@ program define bootmakr, rclass
                 // Print progress dot for each iteration
                 display as text "." _continue
 
+                if `twoway' {
+                    forvalues d = 1/3 {
+                        quietly summarize bound1_bs_1 if bm_dim == `d' & bm_rep <= `reps_i'
+                        local tw_v`d' = r(Var)
+                    }
+                    local tw_v = `tw_v1' + `tw_v2' - `tw_v3'
+                    if `tw_v' >= . | `tw_v' < 0 {
+                        local tw_v = max(`tw_v1', `tw_v2')
+                    }
+                    local se_conv = sqrt(`tw_v')
+                    if `tw_t' {
+                        local pval_conv = 2 * ttail(`tw_df', abs(`obs_coef1' / `se_conv'))
+                    }
+                    else {
+                        local pval_conv = 2 * normal(-abs(`obs_coef1' / `se_conv'))
+                    }
+                }
+                else {
                 // Compute SE from first `reps_i' observations
                 quietly summarize bound1_bs_1 in 1/`reps_i'
                 local se_conv = r(sd)
@@ -1570,6 +1890,7 @@ program define bootmakr, rclass
                 quietly count if bound1_bs_1 >= 0 in 1/`reps_i'
                 local pR = r(N) / `reps_i'
                 local pval_conv = 2 * min(`pL', `pR')
+                }
 
                 // Store results
                 post `conv_results' (`reps_i') (`se_conv') (`pval_conv')
@@ -1580,6 +1901,10 @@ program define bootmakr, rclass
         display ""  // New line after progress dots
 
         // Create histogram of bootstrap distribution before leaving this dataset
+        // (two-way: the replications of the intersection run, as in R)
+        if `twoway' {
+            quietly keep if bm_dim == 3 & !missing(bound1_bs_1)
+        }
         quietly summarize bound1_bs_1, detail
         local p50 = r(p50)
         local boot_mean = r(mean)
@@ -1711,7 +2036,20 @@ program define bootmakr, rclass
     return scalar N = `N'
     return scalar N_reps = `N_reps'
     return scalar N_successful = `N_successful'
-    if "`cluster'" != "" {
+    if `twoway' {
+        return scalar N_clust1 = `N_clust1'
+        return scalar N_clust2 = `N_clust2'
+        return scalar N_clust12 = `N_clust3'
+        return scalar N_fail = `N_misreps'
+        return scalar var_neg_fix = `tw_negfix'
+        if `tw_t' {
+            return scalar crit_df = `tw_df'
+        }
+        return local twoway_crit = cond(`tw_t', "t", "normal")
+        return local method "cgm_twoway"
+        return matrix twoway = `twm'
+    }
+    else if "`cluster'" != "" {
         return scalar N_clust = `N_clust'
     }
 
@@ -1758,11 +2096,13 @@ program define bootmakr, rclass
         if `have_sec' {
             return scalar se_conv      = `se_c'
             return scalar se_robust    = `se_r'
-            return scalar se_ratio     = `om'
-            return scalar se_ratio_cap = `om_cap'
+            if `have_rat' {
+                return scalar se_ratio     = `om'
+                return scalar se_ratio_cap = `om_cap'
+            }
             return local robust_type "`rob_type'"
             return matrix se_compare = `secmp'
-            if `pool_n' > 0 {
+            if `pool_n' > 0 & `have_rat' {
                 return matrix se_ratio_bench = `serat'
             }
         }
@@ -1811,7 +2151,57 @@ program define bootmakr, rclass
     }
 
     // Return matrix
-    return matrix ci_percentile = ci_percentile
+    if `twoway' {
+        return matrix ci_twoway = ci_twoway
+    }
+    else {
+        return matrix ci_percentile = ci_percentile
+    }
+end
+
+* Number of clusters among the rows in the sample: distinct values of one
+* variable, or distinct pairs of two. The order of the data is restored.
+program define _bm_nclust, rclass sortpreserve
+    version 14.0
+    syntax varlist(min=1 max=2), touse(varname)
+    tempvar f
+    quietly bysort `touse' `varlist': generate byte `f' = (_n == 1) & `touse'
+    quietly count if `f'
+    return scalar n = r(N)
+end
+
+* Identifier of the intersection of two cluster variables (1, 2, ...) among
+* the rows in the sample. The order of the data is restored.
+program define _bm_group, sortpreserve
+    version 14.0
+    syntax varlist(min=2 max=2), touse(varname) GENerate(name)
+    tempvar f
+    quietly bysort `touse' `varlist': generate byte `f' = (_n == 1) & `touse'
+    quietly generate long `generate' = sum(`f') if `touse'
+end
+
+* Two-way CR1 standard error of the treatment coefficient: the CR1 variances
+* with the first and with the second cluster variable minus that with their
+* intersection, each with Stata's own correction G/(G-1) * (n-1)/(n-k).
+* r(se) is missing if the combination is not positive or a variance could
+* not be computed.
+program define _bm_cr2, rclass
+    version 14.0
+    syntax , cmd(string asis) treat(string) c1(varname) c2(varname) c12(varname)
+    tempname v v1
+    scalar `v' = 0
+    local j = 0
+    foreach c in `c1' `c2' `c12' {
+        local ++j
+        scalar `v1' = .
+        capture quietly regress `cmd', vce(cluster `c')
+        if _rc == 0 {
+            capture scalar `v1' = _se[`treat']^2
+        }
+        scalar `v' = `v' + cond(`j' == 3, -1, 1) * `v1'
+    }
+    return scalar v = `v'
+    return scalar se = cond(`v' > 0 & `v' < ., sqrt(`v'), .)
 end
 
 * ==========================================================================
@@ -2233,6 +2623,416 @@ void bm_contour(string scalar snames, string scalar value, real scalar lim,
         cv[j, 2] = bm_pctile(a, p1)
         cv[j, 3] = bm_pctile(a, p2)
         cv[j, 4] = 2*min((sum(a :<= 0)/B, sum(a :>= 0)/B))
+    }
+    if (value == "estimate") {
+        col = 1
+        st_local("ct_which", "estimate")
+    }
+    else if (value == "pvalue") {
+        col = 4
+        st_local("ct_which", "pvalue")
+    }
+    else if (cv[1, 1] < 0) {
+        col = 3
+        st_local("ct_which", "upper")
+    }
+    else {
+        col = 2
+        st_local("ct_which", "lower")
+    }
+
+    Z = J(grid*grid, 3, .)
+    r = 0
+    for (i = 1; i <= grid; i++) {
+        for (j = 1; j <= grid; j++) {
+            r++
+            bf = sqrt(x[i]/(1 - x[i])*y[j])
+            pos = (bfmax > 0 ? bf/bfmax*(nb - 1) : 0)
+            lo = floor(pos)
+            if (lo >= nb - 1) Z[r, 3] = cv[nb, col]
+            else {
+                fr = pos - lo
+                Z[r, 3] = cv[lo + 1, col] + fr*(cv[lo + 2, col] - cv[lo + 1, col])
+            }
+            Z[r, 1] = x[i]
+            Z[r, 2] = y[j]
+        }
+    }
+    st_local("ct_const", strofreal(min(Z[., 3]) == max(Z[., 3])))
+    st_dropvar(.)
+    idx = st_addvar("double", ("r2dz_x", "r2yz_dx", "z"))
+    st_addobs(rows(Z))
+    st_store(., idx, Z)
+}
+
+// ==========================================================================
+// Two-way clustering (two cluster variables). The data in memory hold the
+// replications of three bootstrap runs, bm_dim = 1 (clusters of the first
+// variable, G), 2 (of the second, H) and 3 (of their intersection, GH). The
+// variance of the adjusted estimate is V_G + V_H - V_GH (Cameron, Gelbach
+// and Miller 2011). These functions follow the R package: .compute_twoway_stats,
+// .bootstrap_rv_twoway, .breakdown_twoway, .fixed_strength_se,
+// .strength_curve. Where R refines a bracket with uniroot, bisection is
+// used here.
+// ==========================================================================
+
+// Two-sided critical value and p-value: normal, or t if df is not missing
+real scalar bm_tw_crit(real scalar alpha, real scalar df)
+{
+    return(df < . ? invttail(df, alpha/2) : invnormal(1 - alpha/2))
+}
+
+real scalar bm_tw_pval(real scalar est, real scalar se, real scalar df)
+{
+    real scalar z
+
+    if (est >= . | se >= .) return(.)
+    if (se == 0) return(est == 0 ? . : 0)
+    z = abs(est/se)
+    return(df < . ? 2*ttail(df, z) : 2*normal(-z))
+}
+
+// V_G + V_H - V_GH, and max(V_G, V_H) where that is missing or negative
+// (the silent fallback of the robustness value, the breakdown kd and the
+// fixed-strength standard error in R; the table has its own, with a warning)
+real scalar bm_tw_v2(real scalar vg, real scalar vh, real scalar vgh)
+{
+    real scalar v2
+
+    v2 = vg + vh - vgh
+    if (v2 >= . | v2 < 0) v2 = max((vg, vh))
+    return(v2)
+}
+
+// Table: for each kd the standard error, interval and p-value, the three
+// variances, whether the fallback was used, and the replications behind
+// each variance. Fewer than 10 replications in a run leave the row empty.
+void bm_tw_table(real scalar nkd, string scalar bname, real scalar alpha,
+                 real scalar df, string scalar outname)
+{
+    real matrix out
+    real rowvector b, vv, nn
+    real colvector dim, x, v
+    real scalar i, d, crit, v2, se, est
+
+    b = st_matrix(bname)
+    dim = st_data(., "bm_dim")
+    crit = bm_tw_crit(alpha, df)
+    out = J(nkd, 11, .)
+    for (i = 1; i <= nkd; i++) {
+        x = st_data(., "bound" + strofreal(i) + "_bs_1")
+        vv = J(1, 3, .)
+        nn = J(1, 3, 0)
+        for (d = 1; d <= 3; d++) {
+            v = select(x, (dim :== d) :& (x :< .))
+            nn[d] = rows(v)
+            if (rows(v) >= 2) vv[d] = variance(v)
+        }
+        out[i, 9] = nn[1]; out[i, 10] = nn[2]; out[i, 11] = nn[3]
+        if (min(nn) < 10) continue
+        out[i, 8] = 0
+        v2 = vv[1] + vv[2] - vv[3]
+        if (v2 < . & v2 < 0) {
+            v2 = max((vv[1], vv[2]))
+            out[i, 8] = 1
+        }
+        se = sqrt(v2)
+        est = b[i]
+        out[i, 1] = se
+        out[i, 2] = est - crit*se
+        out[i, 3] = est + crit*se
+        out[i, 4] = bm_tw_pval(est, se, df)
+        out[i, 5] = vv[1]; out[i, 6] = vv[2]; out[i, 7] = vv[3]
+    }
+    st_matrix(outname, out)
+}
+
+// Adjusted estimates of the replications in M (columns: coefficient, scale,
+// r2d, r2y, r2s) for an omitted variable k times as strong as the benchmark
+// (ky = kd), r2yz limited to 1; missing where the benchmark does not allow
+// the kd. The vector form of bm_bf1().
+real colvector bm_tw_adjk(real matrix M, real scalar k)
+{
+    real colvector e, s, d, y, z, ok, dz, zx, raw, a
+
+    e = M[., 1]; s = M[., 2]; d = M[., 3]; y = M[., 4]; z = M[., 5]
+    ok = (e :< .) :& (s :< .) :& (d :< .) :& (y :< .) :& (z :< .) :&
+         (d :>= 0) :& (d :< 1) :& (y :>= 0) :& (y :<= 1) :& (z :>= 0) :& (z :<= 1)
+    ok = ok :& ((z :<= 0) :| (k :< (1 :- d) :/ z))
+    dz = k*z :/ (1 :- d)
+    zx = k*(z :* d) :/ ((1 :- k*z) :* (1 :- d))
+    ok = ok :& (dz :< 1) :& (zx :< 1) :& (zx :>= 0)
+    raw = ((sqrt(k) :+ sqrt(zx)) :/ sqrt(1 :- zx)):^2 :* (y :/ (1 :- y))
+    raw = rowmin((raw, J(rows(raw), 1, 1)))
+    a = sign(e) :* (abs(e) - s :* sqrt(raw :* dz :/ (1 :- dz)))
+    return(a :/ ok)
+}
+
+// Variance of the non-missing elements; missing if there are fewer than 10
+real scalar bm_tw_var10(real colvector a)
+{
+    real colvector b
+
+    b = select(a, a :< .)
+    if (rows(b) < 10) return(.)
+    return(variance(b))
+}
+
+// Robustness value: |adjusted estimate| / SE minus the critical value at
+// equal strength r, the SE from the three runs
+real scalar bm_tw_hr(real scalar r, real matrix M1, real matrix M2, real matrix M3,
+                     real scalar oe, real scalar os, real scalar crit)
+{
+    real scalar bf, v2, a
+
+    bf = r/sqrt(1 - r)
+    v2 = bm_tw_v2(variance(sign(M1[., 1]) :* (abs(M1[., 1]) - M1[., 2]*bf)),
+                  variance(sign(M2[., 1]) :* (abs(M2[., 1]) - M2[., 2]*bf)),
+                  variance(sign(M3[., 1]) :* (abs(M3[., 1]) - M3[., 2]*bf)))
+    a = abs(abs(oe) - os*bf)
+    if (v2 >= . | a >= .) return(.)
+    if (v2 == 0) return(a == 0 ? . : maxdouble())
+    return(a/sqrt(v2) - crit)
+}
+
+// Bootstrap robustness value, two-way: the smallest r at which the test
+// stops rejecting. A grid of 201 points up to the r at which the adjusted
+// estimate of the original fit is zero locates the first crossing, bisection
+// refines it. `nused' is the number of replications with a coefficient and a
+// scale in the run that has fewest.
+real scalar bm_tw_rv(real matrix M1, real matrix M2, real matrix M3, real scalar oe,
+                     real scalar os, real scalar crit, real scalar nused)
+{
+    real matrix B1, B2, B3
+    real scalar f2, top, n, i, r, rprev, h, hprev, lo, hi, mid, hm, it
+
+    nused = min((sum((M1[., 1] :< .) :& (M1[., 2] :< .)), sum((M2[., 1] :< .) :& (M2[., 2] :< .)),
+                 sum((M3[., 1] :< .) :& (M3[., 2] :< .))))
+    B1 = select(M1, (M1[., 1] :< .) :& (M1[., 2] :< .) :& (M1[., 2] :> 0))
+    B2 = select(M2, (M2[., 1] :< .) :& (M2[., 2] :< .) :& (M2[., 2] :> 0))
+    B3 = select(M3, (M3[., 1] :< .) :& (M3[., 2] :< .) :& (M3[., 2] :> 0))
+    if (rows(B1) < 10 | rows(B2) < 10 | rows(B3) < 10 | oe >= . | os >= .) return(.)
+    h = bm_tw_hr(0, B1, B2, B3, oe, os, crit)
+    if (h >= .) return(.)
+    if (h <= 0) return(0)
+    f2 = (oe/os)^2
+    top = 2*f2/(sqrt(f2^2 + 4*f2) + f2)
+    n = 201
+    rprev = 0
+    hprev = h
+    for (i = 2; i <= n; i++) {
+        r = (i == n ? top : (i - 1)*(top/(n - 1)))
+        h = bm_tw_hr(r, B1, B2, B3, oe, os, crit)
+        if (h <= 0) {
+            if (hprev >= .) return(.)
+            lo = rprev
+            hi = r
+            for (it = 1; it <= 200; it++) {
+                mid = (lo + hi)/2
+                if (mid <= lo | mid >= hi) break
+                hm = bm_tw_hr(mid, B1, B2, B3, oe, os, crit)
+                if (hm >= .) return(.)
+                if (hm <= 0) hi = mid
+                else lo = mid
+            }
+            return(hi)
+        }
+        rprev = r
+        hprev = h
+    }
+    return(.)
+}
+
+// Breakdown kd: |adjusted estimate| / SE minus the critical value at kd = k,
+// the variances taken over the replications that have a bound at that kd
+// (at least 10 in each run, otherwise missing)
+real scalar bm_tw_hk(real scalar k, real matrix M1, real matrix M2, real matrix M3,
+                     real scalar oe, real scalar os, real scalar od, real scalar oy,
+                     real scalar oz, real scalar crit)
+{
+    real scalar v1, v2, v3, v, bf, dz, yz, a
+
+    v1 = bm_tw_var10(bm_tw_adjk(M1, k))
+    v2 = bm_tw_var10(bm_tw_adjk(M2, k))
+    v3 = bm_tw_var10(bm_tw_adjk(M3, k))
+    if (v1 >= . | v2 >= . | v3 >= .) return(.)
+    v = bm_tw_v2(v1, v2, v3)
+    bf = bm_bf1(od, oy, oz, k, k, dz, yz)
+    if (bf >= . | v >= .) return(.)
+    a = abs(abs(oe) - os*bf)
+    if (v == 0) return(a == 0 ? . : maxdouble())
+    return(a/sqrt(v) - crit)
+}
+
+// Breakdown kd, two-way: the first kd at which the test stops rejecting. A
+// grid of 401 points up to the kd at which the adjusted estimate of the
+// original fit is zero, then bisection. Returns (kd, replications with a
+// bound at that kd in the run with fewest, replications with a bound at
+// kd = 0 in the run with fewest, code): code 0 found, 2 the estimate of the
+// original fit does not reach zero while the benchmark gives a bound, 3 too
+// few replications with a bound, or no crossing found.
+real rowvector bm_tw_breakdown(real matrix M1, real matrix M2, real matrix M3,
+                               real scalar oe, real scalar os, real scalar od,
+                               real scalar oy, real scalar oz, real scalar crit,
+                               real scalar last)
+{
+    real scalar nreps, upper, n, i, k, kprev, h, lo, hi, mid, hm, it, kd, nused
+
+    nreps = min((sum(bm_tw_adjk(M1, 0) :< .), sum(bm_tw_adjk(M2, 0) :< .), sum(bm_tw_adjk(M3, 0) :< .)))
+    upper = bm_cross1(oe, os, od, oy, oz, last)
+    if (upper >= .) return((., ., nreps, 2))
+    n = 401
+    kprev = 0
+    kd = .
+    for (i = 1; i <= n; i++) {
+        k = (i == n ? upper : (i - 1)*(upper/(n - 1)))
+        h = bm_tw_hk(k, M1, M2, M3, oe, os, od, oy, oz, crit)
+        if (h >= .) return((., ., nreps, 3))
+        if (h <= 0) {
+            if (i == 1) kd = 0
+            else {
+                lo = kprev
+                hi = k
+                for (it = 1; it <= 200; it++) {
+                    mid = (lo + hi)/2
+                    if (mid <= lo | mid >= hi) break
+                    hm = bm_tw_hk(mid, M1, M2, M3, oe, os, od, oy, oz, crit)
+                    if (hm >= .) return((., ., nreps, 3))
+                    if (hm <= 0) hi = mid
+                    else lo = mid
+                }
+                kd = hi
+            }
+            nused = min((sum(bm_tw_adjk(M1, kd) :< .), sum(bm_tw_adjk(M2, kd) :< .),
+                         sum(bm_tw_adjk(M3, kd) :< .)))
+            return((kd, nused, nreps, 0))
+        }
+        kprev = k
+    }
+    return((., ., nreps, 3))
+}
+
+// The replications of one run as a matrix (coefficient, scale, r2d, r2y,
+// r2s); without a benchmark the last three columns are missing
+real matrix bm_tw_get(real scalar d, real scalar dobench, real scalar hassemi)
+{
+    real colvector dim, E, S, D, Y, Z
+    real matrix M
+
+    dim = st_data(., "bm_dim")
+    E = st_data(., "est_bs_1")
+    S = st_data(., "scale_bs_1")
+    if (dobench) {
+        D = st_data(., "r2dxj_x_bs_1")
+        Y = st_data(., "r2yxj_dx_bs_1")
+        Z = (hassemi ? st_data(., "r2dxj_x_semi_bs_1") : D)
+    }
+    else {
+        D = J(rows(E), 1, .)
+        Y = D
+        Z = D
+    }
+    M = (E, S, D, Y, Z)
+    return(select(M, dim :== d))
+}
+
+// Entry point for two cluster variables; the same arguments and the same
+// layout of `outname' and `sefixname' as bm_compute(), plus the degrees of
+// freedom of the t reference distribution (missing: normal). In `outname'
+// 6 and 7 are counts in the run with fewest; code 8 is that of
+// bm_tw_breakdown().
+void bm_compute2(string scalar snames, real scalar alpha, real scalar dobench,
+                 real scalar hassemi, string scalar bfname, string scalar outname,
+                 string scalar sefixname, real scalar df)
+{
+    string rowvector tok
+    real scalar oe, os, odof, od, oy, oz, nused, lim, last, code, i, crit, v1, v2, v3, v
+    real colvector bf, sefix
+    real rowvector out, bd
+    real matrix M1, M2, M3
+
+    tok = tokens(snames)
+    oe = st_numscalar(tok[1]); os = st_numscalar(tok[2]); odof = st_numscalar(tok[3])
+    od = st_numscalar(tok[4]); oy = st_numscalar(tok[5]); oz = st_numscalar(tok[6])
+    M1 = bm_tw_get(1, dobench, hassemi)
+    M2 = bm_tw_get(2, dobench, hassemi)
+    M3 = bm_tw_get(3, dobench, hassemi)
+    crit = bm_tw_crit(alpha, df)
+    out = J(1, 10, .)
+
+    out[1] = bm_tw_rv(M1, M2, M3, oe, os, crit, nused)
+    out[2] = nused
+
+    bf = st_matrix(bfname)
+    sefix = J(rows(bf), 1, .)
+    for (i = 1; i <= rows(bf); i++) {
+        if (bf[i] < .) {
+            v1 = bm_tw_var10(sign(M1[., 1]) :* (abs(M1[., 1]) - M1[., 2]*bf[i]))
+            v2 = bm_tw_var10(sign(M2[., 1]) :* (abs(M2[., 1]) - M2[., 2]*bf[i]))
+            v3 = bm_tw_var10(sign(M3[., 1]) :* (abs(M3[., 1]) - M3[., 2]*bf[i]))
+            if (v1 < . & v2 < . & v3 < .) {
+                v = bm_tw_v2(v1, v2, v3)
+                sefix[i] = sqrt(v)
+            }
+        }
+    }
+    st_matrix(sefixname, sefix)
+
+    if (dobench) {
+        lim = bm_lim1(od, oy, oz, last)
+        out[3] = (oz > 0 ? (1 - od)/oz : .)
+        out[4] = bm_capk(od, oy, oz, lim, last)
+        bd = bm_tw_breakdown(M1, M2, M3, oe, os, od, oy, oz, crit, last)
+        out[5] = bd[1]; out[6] = bd[2]; out[7] = bd[3]; out[8] = bd[4]
+        out[9] = bm_bd_conv(oe, os, odof, od, oy, oz, alpha, last, code)
+        out[10] = code
+    }
+    st_matrix(outname, out)
+}
+
+// Contour surface with two cluster variables: as bm_contour(), with the
+// interval est +/- crit * SE and the p-value of the two-way test at each
+// bias factor (R's .strength_curve). A negative V_G + V_H - V_GH is replaced
+// by max(V_G, V_H).
+void bm_contour2(string scalar snames, string scalar value, real scalar lim,
+                 real scalar limy, real scalar grid, real scalar alpha, real scalar df)
+{
+    string rowvector tok
+    real scalar oe, os, nb, bfmax, j, i, col, r, bf, pos, lo, fr, crit, v2, se, d
+    real colvector x, y, bfs
+    real matrix cv, Z, M
+    real rowvector idx, v
+    pointer(real matrix) rowvector P
+
+    tok = tokens(snames)
+    oe = st_numscalar(tok[1]); os = st_numscalar(tok[2])
+    P = J(1, 3, NULL)
+    for (d = 1; d <= 3; d++) {
+        M = bm_tw_get(d, 0, 0)
+        M = select(M, (M[., 1] :< .) :& (M[., 2] :< .))
+        if (rows(M) < 10) return
+        P[d] = &(M[., (1, 2)])
+    }
+    crit = bm_tw_crit(alpha, df)
+
+    x = (0::(grid - 1))*(lim/(grid - 1))
+    y = (0::(grid - 1))*(limy/(grid - 1))
+    bfmax = sqrt(lim/(1 - lim)*limy)
+    nb = 400
+    bfs = (0::(nb - 1))*(bfmax/(nb - 1))
+    cv = J(nb, 4, .)
+    v = J(1, 3, .)
+    for (j = 1; j <= nb; j++) {
+        for (d = 1; d <= 3; d++) {
+            v[d] = variance(sign((*P[d])[., 1]) :* (abs((*P[d])[., 1]) - (*P[d])[., 2]*bfs[j]))
+        }
+        v2 = v[1] + v[2] - v[3]
+        if (v2 < . & v2 < 0) v2 = max((v[1], v[2]))
+        se = sqrt(v2)
+        cv[j, 1] = sign(oe)*(abs(oe) - os*bfs[j])
+        cv[j, 2] = cv[j, 1] - crit*se
+        cv[j, 3] = cv[j, 1] + crit*se
+        cv[j, 4] = bm_tw_pval(cv[j, 1], se, df)
     }
     if (value == "estimate") {
         col = 1
