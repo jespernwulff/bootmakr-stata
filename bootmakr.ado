@@ -1,4 +1,4 @@
-*! version 1.2.0  06oct2026  Jesper N. Wulff and Sirio Lonati
+*! version 1.2.0.9000  27nov2026  Jesper N. Wulff and Sirio Lonati
 *! bootmakr: Bootstrap inference for sensemakr sensitivity analysis
 program define bootmakr, rclass
     version 14.0
@@ -91,7 +91,11 @@ program define bootmakr, rclass
             [suppress] ///
             [verbose] ///
             [plot] ///
-            [converge(string)]
+            [converge(string)] ///
+            [FIXBenchmark] ///
+            [CONTour(string)] ///
+            [SEMIweights(varlist numeric)] ///
+            [WPROGram(string asis)]
     }
 
     // Warn about sensemakr-specific options that are ignored in program() mode
@@ -117,6 +121,58 @@ program define bootmakr, rclass
         "`r2dxj_x'" == "" & "`r2yxj_dx'" == "" {
         display as error "benchmark() or gbenchmark() required"
         exit 198
+    }
+
+    // ------------------------------------------------------------------
+    // Options added after 1.2.0 (standard mode only)
+    // ------------------------------------------------------------------
+    // Weighted runs: sensemakr does not accept weights and the bootstrap
+    // prefix does not accept them on the command it runs, so bound and
+    // adjusted estimate are computed in closed form by bootmakr_fit, which
+    // takes the weight as a variable. Only what that closed form covers is
+    // allowed with weights.
+    local weighted = 0
+    if !`program_mode' & "`weight'" != "" {
+        local weighted = 1
+        if !inlist("`weight'", "aweight", "pweight") {
+            display as error "only aweights and pweights are allowed"
+            exit 101
+        }
+        if "`kr'" != "" | "`r2dxj_x'" != "" | "`r2yxj_dx'" != "" | ///
+            "`bound_label'" != "" | "`reduce'" != "" | `q' != 1 {
+            display as error "kr(), r2dxj_x(), r2yxj_dx(), bound_label(), reduce and q() are not available with weights"
+            exit 198
+        }
+        if "`benchmark'" != "" & "`gbenchmark'" != "" {
+            display as error "with weights specify benchmark() or gbenchmark(), not both"
+            exit 198
+        }
+    }
+    if !`weighted' & ("`semiweights'" != "" | `"`wprogram'"' != "") {
+        display as error "semiweights() and wprogram() need weights: [aweight = varname] or [pweight = varname]"
+        exit 198
+    }
+    if "`semiweights'" != "" {
+        local n_semi : word count `semiweights'
+        local n_bsemi : word count `benchmark'
+        if "`gbenchmark'" != "" local n_bsemi = 1
+        if `n_semi' != `n_bsemi' {
+            display as error "semiweights() takes one variable per benchmark() variable (one for gbenchmark()): " ///
+                "`n_semi' given, `n_bsemi' needed"
+            exit 198
+        }
+    }
+    // In standard mode the benchmark the table refers to is known (it is
+    // worked out below, from the rows of e(bounds))
+    local tablebench = !`program_mode'
+
+    // alpha as the user gave it. The line below turns the default 0.05 into
+    // 1 - level/100, which is not the same double (0.05000000000000004 for
+    // level 95); the robustness value and the breakdown kd compare p-values
+    // with alpha and use the clean number.
+    local alpha_c = `alpha'
+    if `alpha' == 0.05 {
+        local alpha_c = (100 - `level') / 100
     }
 
     // Handle level() / alpha() interaction
@@ -196,6 +252,56 @@ program define bootmakr, rclass
         }
     }
 
+    // Parse contour(): what to draw (ci, estimate or pvalue) and suboptions
+    local do_contour = 0
+    local ct_value "ci"
+    local ct_lim = -1
+    local ct_limy = -1
+    local ct_grid = 100
+    local ct_levels = 10
+    local ct_save ""
+    if `"`contour'"' != "" {
+        local do_contour = 1
+        local ctrest `"`contour'"'
+        while `"`ctrest'"' != "" {
+            gettoken token ctrest : ctrest, parse(" ,")
+            if "`token'" == "," {
+                continue
+            }
+            if inlist("`token'", "ci", "estimate", "pvalue") {
+                local ct_value "`token'"
+            }
+            else if regexm("`token'", "^lim\(([0-9.]+)\)$") {
+                local ct_lim = regexs(1)
+            }
+            else if regexm("`token'", "^limy\(([0-9.]+)\)$") {
+                local ct_limy = regexs(1)
+            }
+            else if regexm("`token'", "^grid\(([0-9]+)\)$") {
+                local ct_grid = regexs(1)
+            }
+            else if regexm("`token'", "^levels\(([0-9]+)\)$") {
+                local ct_levels = regexs(1)
+            }
+            else if regexm("`token'", "^savedata\((.+)\)$") {
+                local ct_save = regexs(1)
+            }
+            else if "`token'" != "" {
+                display as error "contour(): `token' not recognized"
+                exit 198
+            }
+        }
+        if (`ct_lim' != -1 & (`ct_lim' <= 0 | `ct_lim' >= 1)) | ///
+            (`ct_limy' != -1 & (`ct_limy' <= 0 | `ct_limy' > 1)) {
+            display as error "contour(): lim() must lie between 0 and 1 (exclusive) and limy() between 0 and 1"
+            exit 198
+        }
+        if `ct_grid' < 10 | `ct_levels' < 1 {
+            display as error "contour(): grid() must be at least 10 and levels() at least 1"
+            exit 198
+        }
+    }
+
     // Set default bounds index if not specified
     if "`boundsindex'" == "" {
         local boundsindex "1 5"
@@ -236,11 +342,96 @@ program define bootmakr, rclass
         display as text "Note: Convergence diagnostics will use first kd value (`kd_first')"
     }
 
+    // Row of e(bounds) that row i of the table is read from. With a single
+    // kd it is the row given in boundsindex(); with several kd the first
+    // rows, one per kd, as before. Up to 1.2.0 the row of boundsindex() was
+    // read and never used, so that the first row was reported whatever the
+    // option said. e(bounds) has one row per benchmark and kd, kd varying
+    // within benchmark: the benchmark() variables in the order given, then
+    // the gbenchmark() group. So with a single kd the row is the number of
+    // the benchmark() variable the table refers to, or, one beyond them,
+    // the group; with several kd the table refers to the first benchmark()
+    // variable, or to the group if there is none. Up to 1.2.0 the
+    // benchmark-strength block described the group whenever gbenchmark()
+    // was given, also when benchmark() was given too and the table
+    // therefore reported its first variable.
+    if `idx1' < 1 | `idx2' < 1 {
+        display as error "boundsindex() takes two positive integers"
+        exit 198
+    }
+    forvalues i = 1/`n_kd' {
+        local brow`i' = cond(`n_kd' > 1, `i', `idx1')
+    }
+    local bidx = cond(`n_kd' > 1, 1, `idx1')
+    local tb_group = 0
+    if !`program_mode' {
+        local n_bench : word count `benchmark'
+        if `bidx' > `n_bench' {
+            if "`gbenchmark'" != "" & `bidx' == `n_bench' + 1 {
+                local tb_group = 1
+            }
+            else {
+                display as error "boundsindex(): row `idx1' requested, but with a single kd the bounds have " ///
+                    `n_bench' + ("`gbenchmark'" != "") " row(s)"
+                exit 198
+            }
+        }
+    }
+    if (`weighted' | "`fixbenchmark'" != "") & `idx2' != 5 {
+        display as error "with weights or fixbenchmark the column of boundsindex() must be 5 (the adjusted estimate)"
+        exit 198
+    }
+
     // Mark sample and weights (standard mode only)
     if !`program_mode' {
-        marksample touse
+        if `weighted' {
+            if `"`wprogram'"' != "" {
+                // the program refills the weight variable, so the weight
+                // must be a variable and not an expression
+                local wtry = trim(subinstr(`"`exp'"', "=", "", 1))
+                capture confirm numeric variable `wtry'
+                if _rc != 0 {
+                    display as error "with wprogram() the weight must be a numeric variable, which the program fills"
+                    exit 198
+                }
+                unab wvar : `wtry', max(1)
+                capture noisily `wprogram'
+                if _rc != 0 {
+                    display as error "wprogram(): `wprogram' failed on the data"
+                    exit _rc
+                }
+            }
+            else {
+                tempvar wvar
+                quietly generate double `wvar' `exp'
+            }
+            marksample touse, zeroweight
+            markout `touse' `wvar' `semiweights'
+            foreach v in `wvar' `semiweights' {
+                quietly count if `touse' & `v' < 0
+                if r(N) > 0 {
+                    display as error "negative weights encountered"
+                    exit 402
+                }
+            }
+            if `"`wprogram'"' != "" & "`semiweights'" == "" & ///
+                ("`benchmark'" != "" | "`gbenchmark'" != "") {
+                display as text "Warning: the weights are re-estimated by wprogram() and no semiweights() are"
+                display as text "         given, so the benchmark is measured with the weights themselves."
+                display as text "         Weights built from the covariates balance the benchmark between"
+                display as text "         treated and control units; its partial R2 with the treatment is then"
+                display as text "         close to zero and the adjusted estimate understates the bias. Supply"
+                display as text "         semiweights(), the weights formed without the benchmark. If the"
+                display as text "         weights do not depend on the benchmark, give the weight variable in"
+                display as text "         semiweights() as well: the results are the same and this warning is"
+                display as text "         not shown."
+            }
+        }
+        else {
+            marksample touse
+        }
     }
-    if "`weight'" != "" {
+    if "`weight'" != "" & `program_mode' {
         local wgt [`weight'`exp']
     }
 
@@ -252,7 +443,12 @@ program define bootmakr, rclass
         if `i' > 1 {
             local bs_exp "`bs_exp' "
         }
-        local bs_exp "`bs_exp'(bound`i': el(e(bounds), `i', `idx2'))"
+        if `program_mode' {
+            local bs_exp "`bs_exp'(bound`i': el(e(bounds), `brow`i'', `idx2'))"
+        }
+        else {
+            local bs_exp "`bs_exp'(bound`i': el(e(bnd), 1, `i'))"
+        }
     }
 
     // Build bootstrap command - construct options carefully
@@ -278,26 +474,31 @@ program define bootmakr, rclass
         }
     }
 
-    // Handle saving option - always save if converge specified
-    if `do_converge' {
-        if "`saving'" == "" {
-            tempfile bsfile
+    // The replications are always saved (in a temporary file unless
+    // saving() is given). In standard mode they are stored in double
+    // precision: besides the adjusted estimates the file holds the
+    // coefficient, its scale and the benchmark's partial R2 of every
+    // replication, from which the robustness value and the breakdown kd are
+    // computed. The table itself is computed from the adjusted estimates
+    // rounded to float, which is what bootstrap stored up to 1.2.0, so that
+    // its numbers are unchanged.
+    if "`saving'" == "" {
+        tempfile bsfile
+        if `program_mode' {
             local bsopts "`bsopts' saving(`bsfile')"
         }
         else {
-            local bsopts "`bsopts' saving(`saving', replace)"
-            local bsfile "`saving'"
+            local bsopts "`bsopts' saving(`bsfile', double)"
         }
     }
     else {
-        if "`saving'" != "" {
+        if `program_mode' {
             local bsopts "`bsopts' saving(`saving', replace)"
-            local bsfile "`saving'"
         }
         else {
-            tempfile bsfile
-            local bsopts "`bsopts' saving(`bsfile')"
+            local bsopts "`bsopts' saving(`saving', double replace)"
         }
+        local bsfile "`saving'"
     }
 
     // Build the command to bootstrap
@@ -378,34 +579,96 @@ program define bootmakr, rclass
     // is computed. The full-sample run draws no random numbers, so the
     // bootstrap replications below are unchanged.
     tempname bstr bnds
+    tempname o_est o_se o_dof o_scale o_r2d o_r2y o_r2s o_npos sm_rv_q sm_rv_qa
+    foreach nm in o_est o_se o_dof o_scale o_r2d o_r2y o_r2s o_npos sm_rv_q sm_rv_qa {
+        scalar ``nm'' = .
+    }
     local have_bstr = 0
     local have_obs  = 0
+    local have_bnds = 0
     local r_yd_x = .
     local impact1 = .
-    quietly `smcmd'
-    capture local r_yd_x = sign(e(treat_coef)) * sqrt(e(r2yd_x))
-    if _rc != 0 local r_yd_x = .
+    // The benchmark the table refers to: the group, or the benchmark()
+    // variable of the row reported
+    local bench_vars ""
+    local bench_lab ""
+    local semivar ""
+    if !`program_mode' {
+        local depvar : word 1 of `varlist'
+        local regs : list varlist - depvar
+        local regs_treat : list regs - treat
+        if `tb_group' {
+            local bench_vars "`gbenchmark'"
+            local bench_lab = subinstr("`gbenchmark'", " ", "+", .)
+            if "`semiweights'" != "" local semivar : word 1 of `semiweights'
+        }
+        else if "`benchmark'" != "" {
+            local bench_vars : word `bidx' of `benchmark'
+            local bench_lab "`bench_vars'"
+            if "`semiweights'" != "" local semivar : word `bidx' of `semiweights'
+        }
+    }
+    if `weighted' {
+        // weighted run: bootmakr_fit computes the bound; e(bounds) is laid
+        // out as sensemakr's and holds the rows of the table's benchmark
+        quietly bootmakr_fit `varlist' if `touse', treat(`treat') nkd(`n_kd') ///
+            benchvars(`bench_vars') kd(`kd') ky(`ky') wvar(`wvar') semivar(`semivar') strict
+        matrix `bnds' = e(bounds)
+        local have_bnds = 1
+        foreach nm in est se dof scale r2d r2y r2s {
+            scalar `o_`nm'' = e(`nm')
+        }
+        scalar `o_npos' = e(N_pos)
+        local r_yd_x = sign(`o_est') * sqrt((`o_est' / `o_se')^2 / ((`o_est' / `o_se')^2 + `o_dof'))
+        // robustness values of Cinelli and Hazlett (2020), as sensemakr
+        // computes them, from the t statistic of the weighted fit
+        tempname fq fcrit fqa
+        scalar `fq' = abs(`o_est' / `o_se') / sqrt(`o_dof')
+        scalar `sm_rv_q' = 0.5 * (sqrt(`fq'^4 + 4 * `fq'^2) - `fq'^2)
+        scalar `fcrit' = invttail(`o_dof' - 1, `alpha_c' / 2) / sqrt(`o_dof' - 1)
+        scalar `fqa' = `fq' - `fcrit'
+        scalar `sm_rv_qa' = cond(`fqa' > 0, 0.5 * (sqrt(`fqa'^4 + 4 * `fqa'^2) - `fqa'^2), 0)
+        if `fqa' > 0 & `fq' > 1 / `fcrit' {
+            scalar `sm_rv_qa' = (`fq'^2 - `fcrit'^2) / (1 + `fq'^2)
+        }
+    }
+    else {
+        quietly `smcmd'
+        capture local r_yd_x = sign(e(treat_coef)) * sqrt(e(r2yd_x))
+        if _rc != 0 local r_yd_x = .
+        capture scalar `sm_rv_q' = e(rv_q)
+        capture scalar `sm_rv_qa' = e(rv_qa)
+        capture confirm matrix e(bounds)
+        if _rc == 0 {
+            matrix `bnds' = e(bounds)
+            local have_bnds = 1
+        }
+    }
     if "`reduce'" != "" {
         local sgn = -sign(`r_yd_x')
     }
     else {
         local sgn = sign(`r_yd_x')
     }
-    capture confirm matrix e(bounds)
-    if _rc == 0 {
-        matrix `bnds' = e(bounds)
+    // rows of `bnds' behind the rows of the table
+    local maxrow = 0
+    forvalues i = 1/`n_kd' {
+        local srow`i' = cond(`weighted', `i', `brow`i'')
+        local maxrow = max(`maxrow', `srow`i'')
+    }
+    if `have_bnds' {
         local bcols : colnames `bnds'
         local c_kd : list posof "kd" in bcols
         local c_ky : list posof "ky" in bcols
         local c_dz : list posof "r2dz_x" in bcols
         local c_yz : list posof "r2yz_dx" in bcols
-        if `c_dz' > 0 & `c_yz' > 0 & rowsof(`bnds') >= `n_kd' {
+        if `c_dz' > 0 & `c_yz' > 0 & rowsof(`bnds') >= `maxrow' {
             matrix `bstr' = J(`n_kd', 8, .)
             forvalues i = 1/`n_kd' {
-                if `c_kd' > 0 matrix `bstr'[`i', 1] = el(`bnds', `i', `c_kd')
-                if `c_ky' > 0 matrix `bstr'[`i', 2] = el(`bnds', `i', `c_ky')
-                local r2dz = el(`bnds', `i', `c_dz')
-                local r2yz = el(`bnds', `i', `c_yz')
+                if `c_kd' > 0 matrix `bstr'[`i', 1] = el(`bnds', `srow`i'', `c_kd')
+                if `c_ky' > 0 matrix `bstr'[`i', 2] = el(`bnds', `srow`i'', `c_ky')
+                local r2dz = el(`bnds', `srow`i'', `c_dz')
+                local r2yz = el(`bnds', `srow`i'', `c_yz')
                 matrix `bstr'[`i', 3] = `r2dz'
                 matrix `bstr'[`i', 4] = `r2yz'
                 matrix `bstr'[`i', 5] = sqrt(`r2dz')
@@ -420,19 +683,16 @@ program define bootmakr, rclass
             local have_bstr = 1
         }
     }
-    if !`program_mode' {
-        local depvar : word 1 of `varlist'
-        local regs : list varlist - depvar
-        local regs_treat : list regs - treat
-        local bench_vars ""
-        if "`gbenchmark'" != "" {
-            local bench_vars "`gbenchmark'"
-            local bench_lab = subinstr("`gbenchmark'", " ", "+", .)
+    local r2dxj_s = .
+    if `weighted' {
+        if "`bench_vars'" != "" & `o_r2d' < . & `o_r2y' < . {
+            local r2dxj_x  = `o_r2d'
+            local r2yxj_dx = `o_r2y'
+            if "`semivar'" != "" local r2dxj_s = `o_r2s'
+            local have_obs = 1
         }
-        else if "`benchmark'" != "" {
-            local bench_vars : word 1 of `benchmark'
-            local bench_lab "`bench_vars'"
-        }
+    }
+    else if !`program_mode' {
         if "`bench_vars'" != "" {
             capture {
                 quietly regress `depvar' `regs' if `touse'
@@ -450,31 +710,141 @@ program define bootmakr, rclass
         }
     }
 
+    // ------------------------------------------------------------------
+    // Original fit as bootmakr_fit sees it (standard mode): coefficient,
+    // scale and the partial R2 of the table's benchmark. Draws no random
+    // numbers and leaves the data as they are.
+    // ------------------------------------------------------------------
+    local have_base = 0
+    local have_bench = 0
+    local fitopts ""
+    local bs_extra ""
+    if !`program_mode' {
+        local fitopts "treat(`treat') nkd(`n_kd') row(`idx1') col(`idx2')"
+        if `tablebench' {
+            local fitopts "`fitopts' benchvars(`bench_vars')"
+        }
+        if !`weighted' {
+            capture quietly bootmakr_fit `varlist' if `touse', `fitopts' smcmd(`smcmd') strict
+            if _rc == 0 {
+                foreach nm in est se dof scale r2d r2y r2s {
+                    scalar `o_`nm'' = e(`nm')
+                }
+                scalar `o_npos' = e(N_pos)
+            }
+        }
+        local have_base = (`o_est' < . & `o_scale' < .)
+        // sensemakr for Stata leaves e(rv_qa) missing when the estimate is
+        // not significant at alpha to begin with; the value is then zero
+        if `have_base' & `sm_rv_qa' >= . & `sm_rv_q' < . & `o_dof' > 1 {
+            if `q' * abs(`o_est' / `o_se') / sqrt(`o_dof') - ///
+                invttail(`o_dof' - 1, `alpha_c' / 2) / sqrt(`o_dof' - 1) <= 0 {
+                scalar `sm_rv_qa' = 0
+            }
+        }
+        local have_bench = (`have_base' & `tablebench' & `o_r2d' < . & `o_r2y' < . & `o_r2s' < .)
+
+        if "`fixbenchmark'" != "" {
+            // bias factor of each kd and the benchmark's partial R2 in the
+            // original fit, used unchanged in every replication
+            if !`have_bstr' | !`have_bench' {
+                display as error "fixbenchmark: the benchmark's strength in the original fit could not be computed"
+                exit 498
+            }
+            tempname fixm
+            matrix `fixm' = J(1, `n_kd' + 3, .)
+            forvalues i = 1/`n_kd' {
+                matrix `fixm'[1, `i'] = sqrt(el(`bstr', `i', 4) * el(`bstr', `i', 3) / (1 - el(`bstr', `i', 3)))
+            }
+            matrix `fixm'[1, `n_kd' + 1] = `o_r2d'
+            matrix `fixm'[1, `n_kd' + 2] = `o_r2y'
+            matrix `fixm'[1, `n_kd' + 3] = `o_r2s'
+            local fitopts "`fitopts' fixmat(`fixm')"
+        }
+        else if `weighted' {
+            local fitopts "`fitopts' kd(`kd') ky(`ky')"
+        }
+        else {
+            local fitopts `"`fitopts' smcmd(`smcmd')"'
+        }
+        if `weighted' {
+            local fitopts `"`fitopts' wvar(`wvar')"'
+            if "`semivar'" != "" & "`fixbenchmark'" == "" {
+                local fitopts `"`fitopts' semivar(`semivar')"'
+            }
+            if `"`wprogram'"' != "" {
+                local fitopts `"`fitopts' wprogram(`wprogram')"'
+            }
+        }
+        if `have_base' {
+            local bs_extra "(est: e(est)) (scale: e(scale))"
+            if `have_bench' {
+                local bs_extra "`bs_extra' (r2dxj_x: e(r2d)) (r2yxj_dx: e(r2y))"
+                if "`semivar'" != "" {
+                    local bs_extra "`bs_extra' (r2dxj_x_semi: e(r2s))"
+                }
+            }
+        }
+    }
+
     // Set seed if provided (immediately before the bootstrap)
     if `seed' > 0 {
         set seed `seed'
     }
 
     // Run bootstrap
-    bootstrap `bs_exp' `wgt', `bsopts': `smcmd'
+    if `program_mode' {
+        bootstrap `bs_exp' `wgt', `bsopts': `smcmd'
+    }
+    else {
+        bootstrap `bs_exp' `bs_extra', `bsopts': bootmakr_fit `varlist' if `touse', `fitopts'
+    }
 
     // Store bootstrap results
-    matrix ci_percentile = e(ci_percentile)
     matrix b_orig = e(b)  // Original point estimate
     local N = e(N)
-    local N_reps = e(N_reps)
-    local N_misreps = e(N_misreps)
     local N_clust = e(N_clust)  // Number of clusters
+    if `program_mode' {
+        matrix ci_percentile = e(ci_percentile)
+        local N_reps = e(N_reps)
+        local N_misreps = e(N_misreps)
+        local bsproc "`bsfile'"
+    }
+    else {
+        // The table rests on the adjusted estimates as bootstrap stored them
+        // up to 1.2.0, in float. bstat is the program bootstrap itself uses
+        // for the percentile interval, so the interval is computed as before.
+        if `weighted' {
+            local N = `o_npos'
+        }
+        preserve
+        quietly use `bsfile', clear
+        local bvars ""
+        local allok "1"
+        forvalues i = 1/`n_kd' {
+            quietly replace bound`i'_bs_1 = float(bound`i'_bs_1)
+            local bvars "`bvars' bound`i'_bs_1"
+            local allok "`allok' & !missing(bound`i'_bs_1)"
+        }
+        quietly count if `allok'
+        local N_reps = r(N)
+        local N_misreps = _N - r(N)
+        quietly bstat `bvars', level(`=(1-`alpha')*100')
+        matrix ci_percentile = e(ci_percentile)
+        tempfile bsproc
+        quietly save `bsproc'
+        restore
+    }
 
     // Compute p-values and SE from bootstrap samples for each kd
     preserve
-    quietly use `bsfile', clear
+    quietly use `bsproc', clear
 
     // Replications in which every bound was computed (the count that R's
     // bootmakr reports as N_successful)
     local allok "1"
     forvalues i = 1/`n_kd' {
-        local allok "`allok' & !missing(bound`i')"
+        local allok "`allok' & !missing(bound`i'_bs_1)"
     }
     quietly count if `allok'
     local N_successful = r(N)
@@ -483,25 +853,25 @@ program define bootmakr, rclass
     forvalues i = 1/`n_kd' {
         quietly {
             // Use correct variable name (bound1, bound2, etc.)
-            keep if !missing(bound`i')
+            keep if !missing(bound`i'_bs_1)
 
             // Standard error, and this kd's own number of successful
             // replications (a bound can be missing for one kd and not
             // for another)
-            summarize bound`i'
+            summarize bound`i'_bs_1
             local se_boot`i' = r(sd)
             local mean_boot`i' = r(mean)
             local N_ok`i' = r(N)
 
             // P-value (two-sided), with this kd's count as denominator
-            count if bound`i' <= 0
+            count if bound`i'_bs_1 <= 0
             local pL = r(N) / `N_ok`i''
-            count if bound`i' >= 0
+            count if bound`i'_bs_1 >= 0
             local pR = r(N) / `N_ok`i''
             local pvalue`i' = 2 * min(`pL', `pR')
         }
         restore, preserve
-        quietly use `bsfile', clear
+        quietly use `bsproc', clear
     }
     restore
 
@@ -510,6 +880,130 @@ program define bootmakr, rclass
         local ci_lower`i' = ci_percentile[1, `i']
         local ci_upper`i' = ci_percentile[2, `i']
         local obs_coef`i' = b_orig[1, `i']
+    }
+
+    // ------------------------------------------------------------------
+    // Robustness value, breakdown kd, standard errors side by side and the
+    // robust-to-conventional ratio (standard mode). Computed from the
+    // replications already drawn and from the original data; nothing here
+    // draws random numbers.
+    // ------------------------------------------------------------------
+    local do_new = (!`program_mode' & `idx2' == 5 & "`reduce'" == "" & `have_base' & `have_bstr')
+    local do_bd = 0
+    local have_sec = 0
+    local pool_n = 0
+    local rv_note ""
+    tempname nout sefix bfv secmp serat se_c se_r kfac om om_wo om_cap shr
+    if `do_new' {
+        // bias factor of each row of the table in the original fit
+        matrix `bfv' = J(`n_kd', 1, .)
+        forvalues i = 1/`n_kd' {
+            if el(`bstr', `i', 3) < 1 {
+                matrix `bfv'[`i', 1] = sqrt(el(`bstr', `i', 4) * el(`bstr', `i', 3) / (1 - el(`bstr', `i', 3)))
+            }
+        }
+        local do_bd = `have_bench'
+        local hassemi = ("`semivar'" != "")
+        preserve
+        quietly use `bsproc', clear
+        mata: bm_compute("`o_est' `o_scale' `o_dof' `o_r2d' `o_r2y' `o_r2s'", `alpha_c', `do_bd', `hassemi', "`bfv'", "`nout'", "`sefix'")
+        restore
+        if `q' != 1 {
+            matrix `nout'[1, 1] = .
+            local rv_note "The bootstrap robustness value is available for q = 1 only."
+        }
+        else if el(`nout', 1, 1) >= . {
+            local rv_note "The bootstrap robustness value could not be computed."
+        }
+
+        // ---- Standard errors of the treatment coefficient: conventional,
+        //      and HC1 or CR1 (Stata's own corrections: n/(n-k), and
+        //      G/(G-1) * (n-1)/(n-k) with clusters)
+        local wconv ""
+        local wrob ""
+        if `weighted' {
+            local wconv "[aweight = `wvar']"
+            local wrob  "[pweight = `wvar']"
+        }
+        if "`cluster'" != "" {
+            local vceopt "vce(cluster `cluster')"
+            local rob_type "CR1 by `cluster'"
+        }
+        else {
+            local vceopt "vce(robust)"
+            local rob_type "HC1"
+        }
+        scalar `se_c' = .
+        scalar `se_r' = .
+        capture {
+            quietly regress `depvar' `regs' `wconv' if `touse'
+            scalar `se_c' = _se[`treat']
+            local s_n = e(N)
+            local s_k = e(rank)
+            local s_df = e(df_r)
+            quietly regress `depvar' `regs' `wrob' if `touse', `vceopt'
+            scalar `se_r' = _se[`treat']
+        }
+        if _rc == 0 & `se_c' > 0 & `se_c' < . & `se_r' < . {
+            local have_sec = 1
+            // one more regressor in the finite-sample correction: the
+            // omitted variable, thought of as included
+            scalar `kfac' = .
+            if `s_n' - `s_k' - 1 > 0 {
+                scalar `kfac' = sqrt((`s_n' - `s_k') / (`s_n' - `s_k' - 1))
+            }
+            matrix `secmp' = J(`n_kd', 5, .)
+            matrix colnames `secmp' = kd bootstrap bootstrap_fixed conventional robust
+            forvalues i = 1/`n_kd' {
+                matrix `secmp'[`i', 1] = el(`bstr', `i', 1)
+                matrix `secmp'[`i', 2] = `se_boot`i''
+                matrix `secmp'[`i', 3] = el(`sefix', `i', 1)
+                if el(`bstr', `i', 3) < 1 & el(`bstr', `i', 4) <= 1 {
+                    scalar `shr' = sqrt((1 - el(`bstr', `i', 4)) / (1 - el(`bstr', `i', 3)))
+                    matrix `secmp'[`i', 4] = `shr' * `se_c' * sqrt(`s_df' / (`s_df' - 1))
+                    matrix `secmp'[`i', 5] = `shr' * `se_r' * `kfac'
+                }
+            }
+
+            // ---- Ratio of robust to conventional SE, and its change when
+            //      each benchmark is taken out and restored
+            scalar `om' = `se_r' / `se_c'
+            scalar `om_cap' = `om'
+            foreach b of local benchmark {
+                local ++pool_n
+                local pool`pool_n' "`b'"
+                local pool`pool_n'_lab "`b'"
+            }
+            if "`gbenchmark'" != "" {
+                local ++pool_n
+                local pool`pool_n' "`gbenchmark'"
+                local pool`pool_n'_lab = subinstr("`gbenchmark'", " ", " + ", .)
+            }
+            if `pool_n' > 0 {
+                matrix `serat' = J(`pool_n', 2, .)
+                matrix colnames `serat' = omega_without change
+                forvalues j = 1/`pool_n' {
+                    local regs_wo : list regs - pool`j'
+                    local same : list regs_wo == regs
+                    if !`same' {
+                        scalar `om_wo' = .
+                        capture {
+                            quietly regress `depvar' `regs_wo' `wconv' if `touse'
+                            scalar `om_wo' = _se[`treat']
+                            quietly regress `depvar' `regs_wo' `wrob' if `touse', `vceopt'
+                            scalar `om_wo' = _se[`treat'] / `om_wo'
+                        }
+                        if _rc == 0 & `om_wo' < . {
+                            matrix `serat'[`j', 1] = `om_wo'
+                            matrix `serat'[`j', 2] = `om' - `om_wo'
+                            if `om' + (`om' - `om_wo') > `om_cap' {
+                                scalar `om_cap' = `om' + (`om' - `om_wo')
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Get kd values for display
@@ -606,6 +1100,23 @@ program define bootmakr, rclass
             display as text "      Benchmark: " as result "`bench_display'" ///
                 as text ", kd = " as result "`kd_display'" as text ", ky = " as result "`ky_display'"
         }
+        if "`bench_lab'" != "" & `n_bench' + ("`gbenchmark'" != "") > 1 {
+            display as text "      The table refers to benchmark " as result "`bench_lab'"
+        }
+        if "`fixbenchmark'" != "" {
+            display as text "      Benchmark strength held at its value in the original data (fixbenchmark)"
+        }
+        if `weighted' {
+            if `"`wprogram'"' != "" {
+                display as text "      Weighted; weights re-estimated in every replication by " as result `"`wprogram'"'
+            }
+            else {
+                display as text "      Weighted; each unit is resampled with its weight"
+            }
+            if "`semivar'" != "" {
+                display as text "      Benchmark measured with semi-weights (Wainstein and Hazlett 2026)"
+            }
+        }
     }
 
     // Additional info if there were failed replications
@@ -626,11 +1137,21 @@ program define bootmakr, rclass
             display as text _col(50) "Partial R2" _col(64) "|Partial corr.|"
             display as text "  with `tlab' | X" ///
                 _col(51) as result %9.4f `r2dxj_x' _col(72) as result %6.3f sqrt(`r2dxj_x')
+            if `r2dxj_s' < . {
+                display as text "  with `tlab' | X, semi-weights" ///
+                    _col(51) as result %9.4f `r2dxj_s' _col(72) as result %6.3f sqrt(`r2dxj_s')
+            }
             display as text "  with `ylab' | `tlab', X" ///
                 _col(51) as result %9.4f `r2yxj_dx' _col(72) as result %6.3f sqrt(`r2yxj_dx')
             display as text "{hline 78}"
         }
-        display as text "Implied strength of the omitted variable (sensemakr bounds):"
+        if `r2dxj_s' < . {
+            display as text "Implied strength of the omitted variable (bounds of Wainstein and Hazlett"
+            display as text "2026, with semi-weights):"
+        }
+        else {
+            display as text "Implied strength of the omitted variable (sensemakr bounds):"
+        }
         display as text _col(6) "kd" _col(14) "ky" _col(22) "R2dz.x" _col(33) "R2yz.dx" ///
             _col(45) "Impact"
         forvalues i = 1/`n_kd' {
@@ -649,6 +1170,252 @@ program define bootmakr, rclass
     }
     else if !`program_mode' {
         display as text "Note: benchmark strength not available (sensemakr returned no e(bounds))"
+    }
+
+    // ------------------------------------------------------------------
+    // Breakdown kd, robustness value, standard errors, ratio
+    // ------------------------------------------------------------------
+    if `do_new' {
+        local pct = strofreal(100 * `alpha_c')
+
+        if `do_bd' {
+            display _newline as text "Breakdown kd (smallest kd at which the estimate is not significant at `pct'%;"
+            display as text "benchmark: " as result "`bench_lab'" as text ", ky = kd)"
+            display as text "{hline 78}"
+            display as text "  Judged with the conventional SE (sensemakr's interval)" ///
+                _col(62) as result %9.4f el(`nout', 1, 9)
+            display as text "  Judged with the bootstrap test of the table" ///
+                _col(62) as result %9.4f el(`nout', 1, 5)
+            display as text "{hline 78}"
+            if el(`nout', 1, 3) < . {
+                display as text "Note: largest kd this benchmark allows: " as result %4.2f el(`nout', 1, 3) ///
+                    as text " (implied R2dz.x reaches 1)."
+            }
+            if el(`nout', 1, 4) < el(`nout', 1, 3) {
+                if `weighted' {
+                    display as text "      A bound exists only below kd = " as result %4.2f el(`nout', 1, 4) ///
+                        as text ": from there the implied"
+                    display as text "      R2yz.dx exceeds 1."
+                }
+                else {
+                    display as text "      sensemakr returns a bound only below kd = " as result %4.2f el(`nout', 1, 4) ///
+                        as text ": from there"
+                    display as text "      the implied R2yz.dx exceeds 1 and it stops."
+                }
+            }
+            if el(`nout', 1, 8) == 1 {
+                display as text "      Bootstrap: fewer than 10 usable replications."
+            }
+            else if el(`nout', 1, 8) == 2 {
+                display as text "      Bootstrap: the estimate stays significant for every kd at which the"
+                display as text "      benchmark gives a bound."
+            }
+            else if el(`nout', 1, 8) == 3 {
+                display as text "      Bootstrap: too few replications have a bound at the kd where the"
+                display as text "      estimate might stop being significant."
+            }
+            if el(`nout', 1, 10) == 2 {
+                display as text "      Conventional: the estimate stays significant for every kd at which"
+                display as text "      the benchmark gives a bound."
+            }
+            if "`kd'" != "`ky'" {
+                display as text "      The breakdown kd takes ky = kd; the call uses a different ky."
+            }
+            if el(`nout', 1, 5) < . & el(`nout', 1, 6) < el(`nout', 1, 7) {
+                display as text "      At this kd " as result el(`nout', 1, 7) - el(`nout', 1, 6) as text " of " ///
+                    as result el(`nout', 1, 7) as text " replications have no bound and are left out, as in"
+                display as text "      the table."
+            }
+        }
+
+        display _newline as text "Robustness value (omitted variable equally strong with treatment and outcome)"
+        display as text "{hline 78}"
+        if `q' == 1 {
+            display as text "  Adjusted estimate = 0" _col(62) as result %9.4f `sm_rv_q'
+        }
+        else {
+            display as text "  Adjusted estimate " as result %3.0f 100 * `q' as text "% lower" ///
+                _col(62) as result %9.4f `sm_rv_q'
+        }
+        display as text "  Not significant at `pct'%, conventional SE (sensemakr)" ///
+            _col(62) as result %9.4f `sm_rv_qa'
+        display as text "  Not significant at `pct'%, bootstrap" _col(62) as result %9.4f el(`nout', 1, 1)
+        display as text "{hline 78}"
+        display as text "Note: partial R2 of the omitted variable with the treatment and with the"
+        display as text "      outcome. Bootstrap: smallest strength at which the bootstrap p-value"
+        display as text "      reaches alpha."
+        if "`rv_note'" != "" {
+            display as text "      `rv_note'"
+        }
+
+        if `have_sec' {
+            local bre = (`tablebench' & "`fixbenchmark'" == "")
+            display _newline as text "Standard errors of the adjusted estimate (closed form: `rob_type')"
+            display as text "{hline `labwidth'}{c TT}{hline `rhs_width'}"
+            if `bre' {
+                display as text _col(`c_pipe') "{c |}" _col(`=`c_pipe'+4') "Bootstrap" _col(`=`c_pipe'+17') "Benchmark" ///
+                    _col(`=`c_pipe'+32') "Conven-" _col(`=`c_pipe'+46') "Closed"
+                display as text _col(`c_pipe') "{c |}" _col(`=`c_pipe'+17') "fixed" ///
+                    _col(`=`c_pipe'+32') "tional" _col(`=`c_pipe'+46') "form"
+            }
+            else {
+                display as text _col(`c_pipe') "{c |}" _col(`=`c_pipe'+4') "Bootstrap" ///
+                    _col(`=`c_pipe'+32') "Conven-" _col(`=`c_pipe'+46') "Closed"
+                display as text _col(`c_pipe') "{c |}" ///
+                    _col(`=`c_pipe'+32') "tional" _col(`=`c_pipe'+46') "form"
+            }
+            display as text "{hline `labwidth'}{c +}{hline `rhs_width'}"
+            local kd_counter = 1
+            foreach kd_val in `kd_list' {
+                if `n_kd' > 1 {
+                    local rowlabel "`treat'_`kd_val'"
+                }
+                else {
+                    local rowlabel "`treat'"
+                }
+                display as text "`rowlabel'" _col(`c_pipe') "{c |}" ///
+                    _col(`=`c_pipe'+4') as result %9.0g el(`secmp', `kd_counter', 2) _continue
+                if `bre' {
+                    display _col(`=`c_pipe'+17') as result %9.0g el(`secmp', `kd_counter', 3) _continue
+                }
+                display _col(`=`c_pipe'+32') as result %9.0g el(`secmp', `kd_counter', 4) ///
+                    _col(`=`c_pipe'+46') as result %9.0g el(`secmp', `kd_counter', 5)
+                local ++kd_counter
+            }
+            display as text "{hline `labwidth'}{c BT}{hline `rhs_width'}"
+            display as text "Note: Bootstrap: as in the table above."
+            if `bre' {
+                display as text "      Benchmark fixed: the bootstrap with the strength of the omitted"
+                display as text "      variable held at its value in the original data, from the same"
+                display as text "      replications."
+            }
+            display as text "      Conventional: sensemakr's adjusted standard error. Closed form: the"
+            display as text "      robust standard error of the original fit, rescaled as in Wainstein and"
+            display as text "      Hazlett (2026) on the assumption that the omitted variable shrinks every"
+            display as text "      residual by the same proportion. The last two refer to the regression"
+            display as text "      that would include the omitted variable, the bootstrap to the sampling"
+            display as text "      variability of the adjusted estimate."
+            if "`strata'" != "" {
+                display as text "      The closed-form robust standard error ignores the strata."
+            }
+
+            local tlab = abbrev("`treat'", 16)
+            display _newline as text "Robust-to-conventional ratio of the standard error of " as result "`tlab'" ///
+                as text " (`rob_type'): " as result %6.4f `om'
+            forvalues j = 1/`pool_n' {
+                if el(`serat', `j', 1) < . {
+                    display as text "  without " as result "`pool`j'_lab'" as text ": " as result %6.4f el(`serat', `j', 1) ///
+                        as text " (change when it is restored: " ///
+                        as result cond(el(`serat', `j', 2) >= 0, "+", "") %6.4f el(`serat', `j', 2) as text ")"
+                }
+            }
+            display as text "Note: unadjusted regression. A ratio away from one means that robust and"
+            display as text "      conventional inference already differ before any omitted variable is"
+            display as text "      considered. The change shows how far restoring an observed covariate"
+            display as text "      moves the ratio, a yardstick for what an omitted variable might do"
+            display as text "      (Acedanski 2026)."
+        }
+    }
+    else if !`program_mode' {
+        display as text "Note: robustness value, breakdown kd and standard-error comparison need the"
+        display as text "      adjusted estimate (column 5 of boundsindex()) and are not available with"
+        display as text "      the reduce option."
+    }
+
+    // ------------------------------------------------------------------
+    // Contour plot of the bootstrap interval limit (or the estimate, or the
+    // p-value) over the two partial R2 of the omitted variable, with that
+    // strength held fixed across replications
+    // ------------------------------------------------------------------
+    if `do_contour' & !`do_new' {
+        display as text "Note: contour() needs standard mode and the adjusted estimate; no plot drawn"
+    }
+    else if `do_contour' {
+        local ct_mx = 0
+        local ct_my = 0
+        forvalues i = 1/`n_kd' {
+            if el(`bstr', `i', 3) < . local ct_mx = max(`ct_mx', el(`bstr', `i', 3))
+            if el(`bstr', `i', 4) < . local ct_my = max(`ct_my', el(`bstr', `i', 4))
+        }
+        if `ct_lim' == -1 local ct_lim = min(max(0.4, 1.2 * `ct_mx'), 0.99)
+        if `ct_limy' == -1 local ct_limy = min(max(0.4, 1.2 * `ct_my'), 1)
+        // percentiles as bootstrap computes them from the level
+        local ct_lev = (1 - `alpha') * 100
+        local ct_p1 = (100 - `ct_lev') / 2
+        local ct_p2 = 100 - `ct_p1'
+        local ct_which ""
+        local ct_const = 0
+        preserve
+        quietly use `bsproc', clear
+        mata: bm_contour("`o_est' `o_scale'", "`ct_value'", `ct_lim', `ct_limy', `ct_grid', `ct_p1', `ct_p2')
+        if "`ct_which'" == "" {
+            display as text "Note: too few usable replications for a contour plot"
+        }
+        else {
+            if `"`ct_save'"' != "" {
+                quietly save `"`ct_save'"', replace
+            }
+            local ct_ci = round((1 - `alpha_c') * 100)
+            if "`ct_which'" == "estimate" local ct_title "Adjusted estimate"
+            if "`ct_which'" == "pvalue"   local ct_title "P-value of the adjusted estimate (percentile bootstrap)"
+            if "`ct_which'" == "lower"    local ct_title "Lower limit of the `ct_ci'% interval (percentile bootstrap)"
+            if "`ct_which'" == "upper"    local ct_title "Upper limit of the `ct_ci'% interval (percentile bootstrap)"
+            // where the bootstrap test stops rejecting: all pairs that share
+            // the bias factor of the bootstrap robustness value
+            local ct_rvline ""
+            local ct_sub ""
+            if el(`nout', 1, 1) > 0 & el(`nout', 1, 1) < 1 {
+                local ct_bf2 = el(`nout', 1, 1)^2 / (1 - el(`nout', 1, 1))
+                local ct_x0 = `ct_bf2' / (`ct_limy' + `ct_bf2')
+                if `ct_x0' < `ct_lim' {
+                    local ct_rvline "(function y = `ct_bf2' * (1 - x) / x, range(`ct_x0' `ct_lim') lcolor(red) lpattern(dash) lwidth(medthick))"
+                    local ct_sub "Dashed line: from here on the bootstrap test is not significant at `pct'%"
+                }
+            }
+            // the rows of the table
+            local ct_pts ""
+            local kd_counter = 1
+            foreach kd_val in `kd_list' {
+                if el(`bstr', `kd_counter', 3) < . & el(`bstr', `kd_counter', 4) < . {
+                    local ct_px = el(`bstr', `kd_counter', 3)
+                    local ct_py = el(`bstr', `kd_counter', 4)
+                    local ct_pl "`kd_val'x `bench_lab'"
+                    if !`tablebench' local ct_pl "kd = `kd_val'"
+                    local ct_pts `"`ct_pts' `ct_py' `ct_px' "`ct_pl'""'
+                }
+                local ++kd_counter
+            }
+            local ct_ptplot ""
+            if `"`ct_pts'"' != "" {
+                local ct_ptplot `"(scatteri `ct_pts', msymbol(D) mcolor(navy) mlabcolor(navy) mlabsize(small) mlabposition(3))"'
+            }
+            local ct_note "Strength of the omitted variable held fixed across replications."
+            if `tablebench' & "`fixbenchmark'" == "" {
+                local ct_note "`ct_note' The table re-estimates the benchmark, so its interval differs."
+            }
+            if `ct_const' {
+                quietly summarize z
+                twoway (scatteri 0 0, msymbol(T) mcolor(black)) `ct_ptplot', ///
+                    xscale(range(0 `ct_lim')) yscale(range(0 `ct_limy')) ///
+                    xtitle("Partial R2 of the omitted variable with the treatment") ///
+                    ytitle("Partial R2 of the omitted variable with the outcome") ///
+                    title("`ct_title'", size(medsmall)) ///
+                    subtitle("Constant over this range: `=strofreal(r(mean), "%9.4g")'", size(small)) ///
+                    legend(off) note("`ct_note'", size(vsmall)) ///
+                    graphregion(color(white)) bgcolor(white) name(bootmakr_contour, replace)
+            }
+            else {
+                twoway (contourline z r2yz_dx r2dz_x, levels(`ct_levels') colorlines format(%6.3f)) ///
+                    `ct_rvline' ///
+                    (scatteri 0 0, msymbol(T) mcolor(black)) `ct_ptplot', ///
+                    xtitle("Partial R2 of the omitted variable with the treatment") ///
+                    ytitle("Partial R2 of the omitted variable with the outcome") ///
+                    title("`ct_title'", size(medsmall)) subtitle("`ct_sub'", size(small) color(red)) ///
+                    note("`ct_note'", size(vsmall)) legend(off) ///
+                    graphregion(color(white)) bgcolor(white) name(bootmakr_contour, replace)
+            }
+        }
+        restore
     }
 
     // Create plot if requested and multiple kd values
@@ -729,10 +1496,10 @@ program define bootmakr, rclass
         display _newline as text "Computing convergence statistics" _continue
 
         preserve
-        quietly use `bsfile', clear
+        quietly use `bsproc', clear
 
         // Keep only successful replications
-        quietly keep if !missing(bound1)
+        quietly keep if !missing(bound1_bs_1)
         local total_reps = _N
 
         // Set up storage for convergence results
@@ -750,13 +1517,13 @@ program define bootmakr, rclass
                 display as text "." _continue
 
                 // Compute SE from first `reps_i' observations
-                quietly summarize bound1 in 1/`reps_i'
+                quietly summarize bound1_bs_1 in 1/`reps_i'
                 local se_conv = r(sd)
 
                 // Compute p-value from first `reps_i' observations
-                quietly count if bound1 <= 0 in 1/`reps_i'
+                quietly count if bound1_bs_1 <= 0 in 1/`reps_i'
                 local pL = r(N) / `reps_i'
-                quietly count if bound1 >= 0 in 1/`reps_i'
+                quietly count if bound1_bs_1 >= 0 in 1/`reps_i'
                 local pR = r(N) / `reps_i'
                 local pval_conv = 2 * min(`pL', `pR')
 
@@ -769,13 +1536,13 @@ program define bootmakr, rclass
         display ""  // New line after progress dots
 
         // Create histogram of bootstrap distribution before leaving this dataset
-        quietly summarize bound1, detail
+        quietly summarize bound1_bs_1, detail
         local p50 = r(p50)
         local boot_mean = r(mean)
         local boot_sd = r(sd)
 
         // Create histogram
-        twoway (histogram bound1, freq color(navy%30) lcolor(navy)), ///
+        twoway (histogram bound1_bs_1, freq color(navy%30) lcolor(navy)), ///
             xline(`obs_coef1', lcolor(black) lwidth(medium) lpattern(dash)) ///
             ytitle("") ///
             ylabel(none) ///
@@ -926,6 +1693,41 @@ program define bootmakr, rclass
         return scalar r_yd_x = `r_yd_x'
     }
 
+    // Results added after 1.2.0
+    if `do_new' {
+        return scalar coef       = `o_est'
+        return scalar scale      = `o_scale'
+        return scalar rv_q       = `sm_rv_q'
+        return scalar rv_qa      = `sm_rv_qa'
+        return scalar rv_qa_boot = el(`nout', 1, 1)
+        return scalar rv_n_used  = el(`nout', 1, 2)
+        if `do_bd' {
+            return scalar kd_breakdown      = el(`nout', 1, 5)
+            return scalar kd_breakdown_conv = el(`nout', 1, 9)
+            return scalar kd_limit          = el(`nout', 1, 3)
+            return scalar kd_max            = el(`nout', 1, 4)
+            return scalar kd_n_used         = el(`nout', 1, 6)
+            return scalar kd_n_reps         = el(`nout', 1, 7)
+            return local breakdown_benchmark "`bench_lab'"
+        }
+        if `have_sec' {
+            return scalar se_conv      = `se_c'
+            return scalar se_robust    = `se_r'
+            return scalar se_ratio     = `om'
+            return scalar se_ratio_cap = `om_cap'
+            return local robust_type "`rob_type'"
+            return matrix se_compare = `secmp'
+            if `pool_n' > 0 {
+                return matrix se_ratio_bench = `serat'
+            }
+        }
+    }
+    if !`program_mode' {
+        if `r2dxj_s' < . {
+            return scalar r2dxj_x_semi = `r2dxj_s'
+        }
+    }
+
     // Return matrix with all results if multiple kd
     if `n_kd' > 1 {
         tempname results
@@ -965,4 +1767,419 @@ program define bootmakr, rclass
 
     // Return matrix
     return matrix ci_percentile = ci_percentile
+end
+
+* ==========================================================================
+* Mata: quantities computed from the stored replications
+* ==========================================================================
+* For every replication the file of replications holds the unadjusted
+* coefficient of the treatment (est), its scale = se * sqrt(dof), and the two
+* partial R2 of the benchmark the table refers to (r2d with the treatment,
+* r2y with the outcome; with semi-weights also r2s). The bias-adjusted
+* estimate is
+*     sign(est) * (|est| - scale * bf),   bf = sqrt(r2yz * r2dz / (1 - r2dz)),
+* and the bound (r2dz, r2yz) is a closed form in kd and the benchmark's
+* partial R2, so the adjusted estimate of every replication can be evaluated
+* at any kd, or at any strength, without refitting.
+version 14.0
+mata:
+
+// Bias factor of an omitted variable k times as strong as the benchmark
+// (ky on the outcome side); missing where the bound does not exist. The
+// bound is that of Cinelli and Hazlett (2020) and, with r2s different from
+// r2d, of Wainstein and Hazlett (2026, equations 25 and 26). It does not
+// exist once the implied r2dz reaches 1 or the implied r2yz exceeds 1: at
+// the latter point sensemakr for Stata stops with an error (the R package
+// sets r2yz to 1 and goes on), and the table follows sensemakr.
+real scalar bm_bf1(real scalar r2d, real scalar r2y, real scalar r2s,
+                   real scalar k, real scalar ky, real scalar r2dz, real scalar r2yz)
+{
+    real scalar dz, zx, raw
+
+    r2dz = .
+    r2yz = .
+    if (r2d >= . | r2y >= . | r2s >= . | k >= . | ky >= .) return(.)
+    if (r2d < 0 | r2d >= 1 | r2y < 0 | r2y > 1 | r2s < 0 | r2s > 1 | k < 0) return(.)
+    if (r2s > 0) {
+        if (k >= (1 - r2d)/r2s) return(.)
+    }
+    dz = k*r2s/(1 - r2d)
+    zx = k*(r2s*r2d)/((1 - k*r2s)*(1 - r2d))
+    if (dz >= 1 | zx >= 1 | zx < 0) return(.)
+    raw = ((sqrt(ky) + sqrt(zx))/sqrt(1 - zx))^2*(r2y/(1 - r2y))
+    if (raw >= . | raw > 1) return(.)
+    r2dz = dz
+    r2yz = raw
+    return(sqrt(raw*dz/(1 - dz)))
+}
+
+// Largest kd with a bound: the bound exists below the value returned and
+// not at or above it (missing: no limit). `last' is a kd at which the bound
+// still exists, as close to the limit as doubles allow.
+real scalar bm_lim1(real scalar r2d, real scalar r2y, real scalar r2s, real scalar last)
+{
+    real scalar limd, lo, hi, mid, a, b, i
+
+    last = .
+    if (bm_bf1(r2d, r2y, r2s, 0, 0, a, b) >= .) return(0)
+    limd = (r2s > 0 ? (1 - r2d)/r2s : .)
+    if (limd < .) {
+        hi = limd*(1 - 1e-12)
+        if (bm_bf1(r2d, r2y, r2s, hi, hi, a, b) < .) {
+            last = hi
+            return(limd)
+        }
+    }
+    else {
+        hi = 1
+        while (bm_bf1(r2d, r2y, r2s, hi, hi, a, b) < . & hi < 1e12) hi = 2*hi
+        if (bm_bf1(r2d, r2y, r2s, hi, hi, a, b) < .) {
+            last = hi
+            return(.)
+        }
+    }
+    lo = 0
+    for (i = 1; i <= 2000; i++) {
+        mid = (lo + hi)/2
+        if (mid <= lo | mid >= hi) break
+        if (bm_bf1(r2d, r2y, r2s, mid, mid, a, b) < .) lo = mid
+        else hi = mid
+    }
+    last = lo
+    return(hi)
+}
+
+// kd at which the adjusted estimate reaches zero: the upper end of the final
+// bisection bracket, where it is at or just beyond zero. Missing if it does
+// not get there while a bound exists.
+real scalar bm_cross1(real scalar e, real scalar s, real scalar r2d, real scalar r2y,
+                      real scalar r2s, real scalar last)
+{
+    real scalar lo, hi, mid, g, a, b, i
+
+    if (last >= .) return(.)
+    g = abs(e) - s*bm_bf1(r2d, r2y, r2s, last, last, a, b)
+    if (g >= . | g > 0) return(.)
+    lo = 0
+    hi = last
+    for (i = 1; i <= 200; i++) {
+        mid = (lo + hi)/2
+        if (mid <= lo | mid >= hi) break
+        g = abs(e) - s*bm_bf1(r2d, r2y, r2s, mid, mid, a, b)
+        if (g <= 0) hi = mid
+        else lo = mid
+    }
+    return(hi)
+}
+
+// Bootstrap robustness value: the smallest r, with r2dz = r2yz = r, from
+// which the percentile p-value of the adjusted estimate,
+// 2 * min(share <= 0, share >= 0), is at least alpha. At equal strength the
+// bias factor is r / sqrt(1 - r), and a replication's adjusted estimate is
+// zero at r = 2 f2 / (sqrt(f2^2 + 4 f2) + f2), f2 = (est / scale)^2. The
+// p-value changes only at these points, so the search over them is exact.
+// As in the table, the adjustment follows the sign of the coefficient in
+// each replication, so both tails are counted.
+real scalar bm_rv_boot(real colvector E0, real colvector S0, real scalar alpha, real scalar nused)
+{
+    real colvector ok, e, s, f2, cr, cpos, cneg, cand
+    real scalar B, n0, j, c, ple, nle, nle0, nge0
+
+    nused = sum((E0 :< .) :& (S0 :< .))
+    ok = (E0 :< .) :& (S0 :< .) :& (S0 :> 0)
+    e = select(E0, ok)
+    s = select(S0, ok)
+    B = rows(e)
+    if (B < 10) return(.)
+    if (2*min((sum(e :<= 0)/B, sum(e :>= 0)/B)) >= alpha) return(0)
+    f2 = (e :/ s):^2
+    cr = 2*f2 :/ (sqrt(f2:^2 + 4*f2) + f2)
+    cpos = select(cr, e :> 0)
+    cneg = select(cr, e :< 0)
+    n0 = sum(e :== 0)
+    cand = uniqrows(select(cr, e :!= 0))
+    for (j = 1; j <= rows(cand); j++) {
+        c = cand[j]
+        ple = (rows(cpos) > 0 ? sum(cpos :<= c) : 0)
+        nle = (rows(cneg) > 0 ? sum(cneg :<= c) : 0)
+        nle0 = ple + (rows(cneg) - nle) + n0
+        nge0 = (rows(cpos) - ple) + nle + n0
+        if (2*min((nle0/B, nge0/B)) >= alpha) return(c)
+    }
+    return(.)
+}
+
+// Breakdown kd, percentile bootstrap: the smallest kd (ky = kd) from which
+// the p-value of the table, taken over the replications that have a bound
+// at that kd, is at least alpha. The p-value changes only where a
+// replication's adjusted estimate crosses zero or where a replication
+// reaches its own limit and drops out, so the search over those points is
+// exact. Returns (kd, replications used at that kd, usable replications,
+// code): code 0 found, 1 fewer than 10 usable replications, 2 significant
+// for every kd below klimit, 3 fewer than 10 replications with a bound at
+// the kd in question.
+real rowvector bm_breakdown(real colvector E0, real colvector S0, real colvector D0,
+                            real colvector Y0, real colvector Z0, real scalar alpha,
+                            real scalar klimit)
+{
+    real colvector ok, e, s, d, y, z, lim, cross, cand, pos, neg, zer
+    real scalar B, i, j, c, last, nlim, nvalid, cp, cn, lp, ln, lz, nle0, nge0, p
+
+    ok = (E0 :< .) :& (S0 :< .) :& (S0 :> 0) :& (D0 :< .) :& (Y0 :< .) :& (Z0 :< .) :&
+         (D0 :>= 0) :& (D0 :< 1) :& (Y0 :>= 0) :& (Y0 :<= 1) :& (Z0 :>= 0) :& (Z0 :<= 1)
+    e = select(E0, ok); s = select(S0, ok)
+    d = select(D0, ok); y = select(Y0, ok); z = select(Z0, ok)
+    B = rows(e)
+    if (B < 10) return((., ., B, 1))
+    if (2*min((sum(e :<= 0)/B, sum(e :>= 0)/B)) >= alpha) return((0, B, B, 0))
+
+    lim = J(B, 1, .)
+    cross = J(B, 1, .)
+    for (i = 1; i <= B; i++) {
+        lim[i] = bm_lim1(d[i], y[i], z[i], last)
+        cross[i] = bm_cross1(e[i], s[i], d[i], y[i], z[i], last)
+        if (cross[i] > lim[i]) cross[i] = lim[i]
+    }
+    cand = select(cross, cross :< .) \ select(lim, lim :< .)
+    if (rows(cand) > 0) cand = select(cand, cand :< klimit)
+    if (rows(cand) == 0) return((., ., B, 2))
+    cand = uniqrows(cand)
+
+    pos = e :> 0; neg = e :< 0; zer = e :== 0
+    for (j = 1; j <= rows(cand); j++) {
+        c = cand[j]
+        nlim = sum(lim :<= c)
+        nvalid = B - nlim
+        cp = sum(pos :& (cross :<= c)); lp = sum(pos :& (lim :<= c))
+        cn = sum(neg :& (cross :<= c)); ln = sum(neg :& (lim :<= c))
+        lz = sum(zer :& (lim :<= c))
+        nle0 = (cp - lp) + (sum(neg) - cn) + (sum(zer) - lz)
+        nge0 = (sum(pos) - cp) + (cn - ln) + (sum(zer) - lz)
+        if (nvalid < 10) return((., ., B, 3))
+        p = 2*min((nle0/nvalid, nge0/nvalid))
+        if (p >= alpha) return((c, nvalid, B, 0))
+    }
+    return((., ., B, 2))
+}
+
+// t statistic of the adjusted estimate minus the critical value, judged as
+// sensemakr for Stata judges it: adjusted standard error
+// sqrt((1 - r2yz) / (1 - r2dz)) * se * sqrt(dof / (dof - 1)), and a t
+// critical value with dof - 1 degrees of freedom (the regression that
+// includes the omitted variable has one fewer). sensemakr for R takes dof
+// degrees of freedom here, and so does bootmakr for R; the two breakdown
+// values differ in the sixth or seventh digit.
+real scalar bm_hconv(real scalar k, real scalar e, real scalar s, real scalar dof,
+                     real scalar r2d, real scalar r2y, real scalar r2s, real scalar tcrit)
+{
+    real scalar bf, dz, yz, se, a
+
+    bf = bm_bf1(r2d, r2y, r2s, k, k, dz, yz)
+    if (bf >= .) return(.)
+    a = abs(e) - s*bf
+    se = sqrt((1 - yz)/(1 - dz))*s/sqrt(dof)*sqrt(dof/(dof - 1))
+    if (se >= . | se <= 0) return(a == 0 ? -tcrit : maxdouble())
+    return(abs(a)/se - tcrit)
+}
+
+// Breakdown kd under the conventional standard error: the first kd at which
+// that t statistic falls to the critical value. A grid of 401 points up to
+// the kd at which the adjusted estimate is zero locates the first crossing
+// (the statistic need not be monotone), bisection refines it. code 0 found,
+// 2 never, 3 no bound, 9 not computable.
+real scalar bm_bd_conv(real scalar e, real scalar s, real scalar dof, real scalar r2d,
+                       real scalar r2y, real scalar r2s, real scalar alpha,
+                       real scalar last, real scalar code)
+{
+    real scalar upper, tcrit, n, i, k, kprev, h, lo, hi, mid, hm, it, by
+
+    code = 9
+    if (e >= . | s >= . | dof >= . | dof < 3 | last >= .) return(.)
+    upper = bm_cross1(e, s, r2d, r2y, r2s, last)
+    if (upper >= .) upper = last
+    tcrit = invttail(dof - 1, alpha/2)
+    n = 401
+    by = upper/(n - 1)
+    kprev = 0
+    for (i = 1; i <= n; i++) {
+        k = (i - 1)*by
+        h = bm_hconv(k, e, s, dof, r2d, r2y, r2s, tcrit)
+        if (h >= .) {
+            code = 3
+            return(.)
+        }
+        if (h <= 0) {
+            code = 0
+            if (i == 1) return(0)
+            lo = kprev
+            hi = k
+            for (it = 1; it <= 200; it++) {
+                mid = (lo + hi)/2
+                if (mid <= lo | mid >= hi) break
+                hm = bm_hconv(mid, e, s, dof, r2d, r2y, r2s, tcrit)
+                if (hm <= 0) hi = mid
+                else lo = mid
+            }
+            return(hi)
+        }
+        kprev = k
+    }
+    code = 2
+    return(.)
+}
+
+// Entry point. `snames' names the Stata scalars holding est, scale, dof,
+// r2d, r2y and r2s of the original fit; the replications are the data in
+// memory. Leaves in the Stata matrix `outname'
+//   1 bootstrap robustness value    2 replications behind it
+//   3 largest kd (r2dz reaches 1)   4 largest kd with a bound
+//   5 breakdown kd, bootstrap       6 replications with a bound at that kd
+//   7 usable replications           8 code of bm_breakdown()
+//   9 breakdown kd, conventional   10 code of bm_bd_conv()
+// and in `sefixname' the bootstrap standard error of the adjusted estimate
+// at each bias factor in `bfname', held fixed across replications.
+void bm_compute(string scalar snames, real scalar alpha, real scalar dobench,
+                real scalar hassemi, string scalar bfname, string scalar outname,
+                string scalar sefixname)
+{
+    string rowvector tok
+    real scalar oe, os, odof, od, oy, oz, nused, lim, last, code, i
+    real colvector E, S, D, Y, Z, bf, sefix, a
+    real rowvector out, bd
+
+    tok = tokens(snames)
+    oe = st_numscalar(tok[1]); os = st_numscalar(tok[2]); odof = st_numscalar(tok[3])
+    od = st_numscalar(tok[4]); oy = st_numscalar(tok[5]); oz = st_numscalar(tok[6])
+    E = st_data(., "est_bs_1")
+    S = st_data(., "scale_bs_1")
+    out = J(1, 10, .)
+
+    out[1] = bm_rv_boot(E, S, alpha, nused)
+    out[2] = nused
+
+    bf = st_matrix(bfname)
+    sefix = J(rows(bf), 1, .)
+    for (i = 1; i <= rows(bf); i++) {
+        if (bf[i] < .) {
+            a = sign(E) :* (abs(E) - S*bf[i])
+            a = select(a, a :< .)
+            if (rows(a) >= 10) sefix[i] = sqrt(variance(a))
+        }
+    }
+    st_matrix(sefixname, sefix)
+
+    if (dobench) {
+        D = st_data(., "r2dxj_x_bs_1")
+        Y = st_data(., "r2yxj_dx_bs_1")
+        Z = (hassemi ? st_data(., "r2dxj_x_semi_bs_1") : D)
+        lim = bm_lim1(od, oy, oz, last)
+        out[3] = (oz > 0 ? (1 - od)/oz : .)
+        out[4] = lim
+        bd = bm_breakdown(E, S, D, Y, Z, alpha, lim)
+        out[5] = bd[1]; out[6] = bd[2]; out[7] = bd[3]; out[8] = bd[4]
+        out[9] = bm_bd_conv(oe, os, odof, od, oy, oz, alpha, last, code)
+        out[10] = code
+    }
+    st_matrix(outname, out)
+}
+
+// Percentile as Stata computes it (_pctile, which bootstrap uses): with
+// P = n p / 100, the average of x[P] and x[P+1] if P is an integer and
+// x[floor(P) + 1] otherwise. `a' must be sorted.
+real scalar bm_pctile(real colvector a, real scalar p)
+{
+    real scalar n, P, i
+
+    n = rows(a)
+    P = n*p/100
+    if (abs(P - round(P)) < 1e-9) {
+        i = round(P)
+        if (i < 1) return(a[1])
+        if (i >= n) return(a[n])
+        return((a[i] + a[i + 1])/2)
+    }
+    i = floor(P) + 1
+    if (i > n) i = n
+    return(a[i])
+}
+
+// Contour surface. For a given strength the adjusted estimate depends on
+// the two partial R2 only through the bias factor, so estimate, percentile
+// interval and p-value are computed on 400 bias factors from the stored
+// coefficient and scale of every replication and interpolated onto the
+// grid. Replaces the data in memory by the grid (r2dz_x, r2yz_dx, z) and
+// sets the locals ct_which (estimate, pvalue, lower or upper) and ct_const.
+void bm_contour(string scalar snames, string scalar value, real scalar lim,
+                real scalar limy, real scalar grid, real scalar p1, real scalar p2)
+{
+    string rowvector tok
+    real scalar oe, os, B, nb, bfmax, j, i, col, r, bf, pos, lo, fr
+    real colvector E, S, ok, e, s, a, x, y, bfs
+    real matrix cv, Z
+    real rowvector idx
+
+    tok = tokens(snames)
+    oe = st_numscalar(tok[1]); os = st_numscalar(tok[2])
+    E = st_data(., "est_bs_1")
+    S = st_data(., "scale_bs_1")
+    ok = (E :< .) :& (S :< .)
+    e = select(E, ok)
+    s = select(S, ok)
+    B = rows(e)
+    if (B < 10) return
+
+    x = (0::(grid - 1))*(lim/(grid - 1))
+    y = (0::(grid - 1))*(limy/(grid - 1))
+    bfmax = sqrt(lim/(1 - lim)*limy)
+    nb = 400
+    bfs = (0::(nb - 1))*(bfmax/(nb - 1))
+    cv = J(nb, 4, .)
+    for (j = 1; j <= nb; j++) {
+        a = sort(sign(e) :* (abs(e) - s*bfs[j]), 1)
+        cv[j, 1] = sign(oe)*(abs(oe) - os*bfs[j])
+        cv[j, 2] = bm_pctile(a, p1)
+        cv[j, 3] = bm_pctile(a, p2)
+        cv[j, 4] = 2*min((sum(a :<= 0)/B, sum(a :>= 0)/B))
+    }
+    if (value == "estimate") {
+        col = 1
+        st_local("ct_which", "estimate")
+    }
+    else if (value == "pvalue") {
+        col = 4
+        st_local("ct_which", "pvalue")
+    }
+    else if (cv[1, 1] < 0) {
+        col = 3
+        st_local("ct_which", "upper")
+    }
+    else {
+        col = 2
+        st_local("ct_which", "lower")
+    }
+
+    Z = J(grid*grid, 3, .)
+    r = 0
+    for (i = 1; i <= grid; i++) {
+        for (j = 1; j <= grid; j++) {
+            r++
+            bf = sqrt(x[i]/(1 - x[i])*y[j])
+            pos = (bfmax > 0 ? bf/bfmax*(nb - 1) : 0)
+            lo = floor(pos)
+            if (lo >= nb - 1) Z[r, 3] = cv[nb, col]
+            else {
+                fr = pos - lo
+                Z[r, 3] = cv[lo + 1, col] + fr*(cv[lo + 2, col] - cv[lo + 1, col])
+            }
+            Z[r, 1] = x[i]
+            Z[r, 2] = y[j]
+        }
+    }
+    st_local("ct_const", strofreal(min(Z[., 3]) == max(Z[., 3])))
+    st_dropvar(.)
+    idx = st_addvar("double", ("r2dz_x", "r2yz_dx", "z"))
+    st_addobs(rows(Z))
+    st_store(., idx, Z)
+}
+
 end
