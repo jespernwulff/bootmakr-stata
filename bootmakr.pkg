@@ -4,7 +4,7 @@ d
 d Authors: Jesper N. Wulff and Sirio Lonati
 d Support: https://github.com/jespernwulff/bootmakr-stata/issues
 d
-d Distribution-Date: 20261127
+d Distribution-Date: 20261128
 d
 f bootmakr.ado
 f bootmakr_fit.ado

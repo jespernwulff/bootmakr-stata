@@ -160,7 +160,12 @@ ratio of the robust to the conventional standard error; see
 {pstd}
 The table itself is unchanged from version 1.2.0: for a given seed, a call
 that uses none of the new options returns the numbers that 1.2.0 returns.
-The one exception is the row of {opt boundsindex()}, which 1.2.0 ignored.
+There are two exceptions. The row of {opt boundsindex()}, which 1.2.0
+ignored, is honoured. And where the implied partial R-squared of the omitted
+variable with the outcome exceeds 1, it is now set to 1 and the calculation
+goes on, as in the R package; 1.2.0 stopped there when it happened in the
+data and left the replication out when it happened in a resample (see
+{help bootmakr##breakdown:Breakdown kd and robustness value}).
 
 {pstd}
 A getting-started guide, a step-by-step replication of a published study and
@@ -493,6 +498,9 @@ The first is judged by the confidence interval that {cmd:sensemakr}
 reports, which rests on the conventional OLS standard error: running
 {cmd:sensemakr} with a {cmd:kd} marginally below that value gives an
 interval that excludes zero, marginally above it one that includes zero.
+Where the implied R2yz.dx has been set to 1 the conventional standard error
+is zero, and the value reported is then the {cmd:kd} at which the adjusted
+estimate itself reaches zero.
 
 {phang2}
 The second is judged by the bootstrap test of the table: running
@@ -505,15 +513,28 @@ call.
 A benchmark allows only so large a {cmd:kd}. The bound stops existing where
 the implied partial R-squared of the omitted variable with the treatment
 reaches 1, at {cmd:kd} = (1 - R2dxj.x) / R2dxj.x; this is the "largest kd
-this benchmark allows". {cmd:sensemakr} for Stata also stops where the
-implied partial R-squared with the outcome exceeds 1, which can happen at a
-smaller {cmd:kd}; the block says so when it does. The limits differ between
-replications, and a replication beyond its own limit has no adjusted
-estimate and is left out, as it is in the table; a note says how many are
-left out at the reported value. A benchmark that is strongly related to the
-treatment has a low limit, and close to the limit the bias grows without
-bound, so a breakdown kd near the limit reflects the limit more than the
-estimate.
+this benchmark allows". The limit differs between replications, and a
+replication beyond its own limit has no adjusted estimate and is left out,
+as it is in the table; a note says how many are left out at the reported
+value. A benchmark that is strongly related to the treatment has a low
+limit, and close to the limit the bias grows without bound, so a breakdown
+kd near the limit reflects the limit more than the estimate.
+
+{pstd}
+The implied partial R-squared with the outcome can exceed 1 at a smaller
+{cmd:kd}. It is then set to 1: the omitted variable is taken to explain all
+that is left of the outcome, which is the most that an omitted variable of
+that strength with the treatment can do. This is what {cmd:sensemakr} for R
+and the R package do. {cmd:sensemakr} for Stata stops at that point with an
+error, and {cmd:bootmakr} up to 1.2.0 stopped with it, or left the
+replication out when it happened in a resample. Leaving those replications
+out removes the ones in which the benchmark is strongest, so the rule of the
+R package is used in the data and in every replication. A note says so when
+it applies to the data, {cmd:r(n_capped)} counts the {cmd:kd} of the call
+concerned, and {cmd:r(kd_max)} is the {cmd:kd} from which it applies. The
+conventional standard error of the adjusted estimate is zero there.
+{cmd:sensemakr} still stops when a column of {opt boundsindex()} other than
+5 is asked for, and in program mode the user's program decides.
 
 {pstd}
 The {bf:robustness value} of the treatment coefficient needs no benchmark:
@@ -549,16 +570,17 @@ or more, and expect them still to differ by a few percent from one seed to
 the next.
 
 {pstd}
-{bf:Differences from the R package.} (1) Where the implied partial
-R-squared with the outcome exceeds 1, the R package sets it to 1 and goes
-on, and {cmd:sensemakr} for Stata stops. The Stata command follows
-{cmd:sensemakr} for Stata, so that the rerun property above holds in Stata;
-the two breakdown values can differ when that point lies below them. (2) The
-interval of {cmd:sensemakr} for Stata uses a t critical value with one
-degree of freedom fewer than that of {cmd:sensemakr} for R, and the
-conventional breakdown kd follows the interval of the program at hand; the
-two differ in the sixth or seventh digit. (3) Two-way clustering is not
-available in Stata.
+{bf:The R package.} The Stata command and the R package compute these
+numbers in the same way: applied to the same replications they return the
+same robustness value and the same breakdown kd. The conventional breakdown
+kd uses a t critical value with one degree of freedom fewer than the fit in
+both, as the interval of {cmd:sensemakr} for Stata does; the interval that
+{cmd:sensemakr} for R prints takes the degrees of freedom of the fit and
+reaches zero at a {cmd:kd} that differs in the sixth or seventh digit. Two
+differences remain. Two-way clustering is available in R only. And the
+percentile of the bootstrap interval is Stata's in Stata and R's default in
+R, so the two programs give slightly different limits for the same
+replications.
 
 
 {marker secompare}{...}
@@ -722,7 +744,8 @@ warning, because survey weights cannot be told apart from estimated ones.
 {synopt:{cmd:r(kd_breakdown)}}breakdown kd, bootstrap{p_end}
 {synopt:{cmd:r(kd_breakdown_conv)}}breakdown kd, conventional standard error{p_end}
 {synopt:{cmd:r(kd_limit)}}largest kd the benchmark allows: implied R2dz.x reaches 1{p_end}
-{synopt:{cmd:r(kd_max)}}largest kd at which a bound exists: smaller than {cmd:r(kd_limit)} if the implied R2yz.dx exceeds 1 first{p_end}
+{synopt:{cmd:r(kd_max)}}kd from which the implied R2yz.dx exceeds 1 and is set to 1; equal to {cmd:r(kd_limit)} if that does not happen{p_end}
+{synopt:{cmd:r(n_capped)}}number of kd in the call at which the implied R2yz.dx was set to 1 in the data{p_end}
 {synopt:{cmd:r(kd_n_used)}}replications with a bound at the breakdown kd{p_end}
 {synopt:{cmd:r(kd_n_reps)}}replications with a coefficient, a scale and a benchmark{p_end}
 {synopt:{cmd:r(se_conv)}}conventional standard error of the treatment coefficient{p_end}

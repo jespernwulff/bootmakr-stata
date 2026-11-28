@@ -1,4 +1,4 @@
-*! version 1.2.0.9000  27nov2026  Jesper N. Wulff and Sirio Lonati
+*! version 1.2.0.9000  28nov2026  Jesper N. Wulff and Sirio Lonati
 *! bootmakr: Bootstrap inference for sensemakr sensitivity analysis
 program define bootmakr, rclass
     version 14.0
@@ -608,22 +608,65 @@ program define bootmakr, rclass
             if "`semiweights'" != "" local semivar : word `bidx' of `semiweights'
         }
     }
+    // closedfit: the bound of the original fit comes from bootmakr_fit's
+    // closed form and not from sensemakr. That is so in a weighted run, and
+    // in an unweighted run in which sensemakr stops because the implied
+    // R2yz.dx exceeds 1: sensemakr for R sets it to 1 there and goes on, and
+    // so does bootmakr (fbopts hands bootmakr_fit what it needs for that).
+    local closedfit = 0
+    local ncap = 0
+    local fbopts ""
+    if !`program_mode' & !`weighted' & `idx2' == 5 & "`bench_vars'" != "" {
+        local fbkd = cond("`kd'" == "", "1", "`kd'")
+        local fbky = cond("`ky'" == "", "`fbkd'", "`ky'")
+        local fbopts "kd(`fbkd') ky(`fbky')"
+        if "`benchmark'" != "" {
+            local fbopts "`fbopts' allb(`benchmark')"
+        }
+        if "`gbenchmark'" != "" {
+            local fbopts "`fbopts' allg(`gbenchmark')"
+        }
+    }
     if `weighted' {
         // weighted run: bootmakr_fit computes the bound; e(bounds) is laid
         // out as sensemakr's and holds the rows of the table's benchmark
         quietly bootmakr_fit `varlist' if `touse', treat(`treat') nkd(`n_kd') ///
             benchvars(`bench_vars') kd(`kd') ky(`ky') wvar(`wvar') semivar(`semivar') strict
+        local closedfit = 1
+    }
+    else if `program_mode' {
+        quietly `smcmd'
+    }
+    else {
+        capture quietly `smcmd'
+        local smrc = _rc
+        if `smrc' == 3498 & "`fbopts'" != "" {
+            capture quietly bootmakr_fit `varlist' if `touse', treat(`treat') nkd(`n_kd') ///
+                row(`idx1') col(`idx2') benchvars(`bench_vars') smcmd(`smcmd') `fbopts' strict
+            if _rc == 0 {
+                if e(fallback) == 1 {
+                    local closedfit = 1
+                }
+            }
+        }
+        if `smrc' != 0 & !`closedfit' {
+            // stop as 1.2.0 did, with sensemakr's own message
+            quietly `smcmd'
+        }
+    }
+    if `closedfit' {
         matrix `bnds' = e(bounds)
         local have_bnds = 1
+        local ncap = e(ncap)
         foreach nm in est se dof scale r2d r2y r2s {
             scalar `o_`nm'' = e(`nm')
         }
         scalar `o_npos' = e(N_pos)
         local r_yd_x = sign(`o_est') * sqrt((`o_est' / `o_se')^2 / ((`o_est' / `o_se')^2 + `o_dof'))
         // robustness values of Cinelli and Hazlett (2020), as sensemakr
-        // computes them, from the t statistic of the weighted fit
+        // computes them, from the t statistic of the fit
         tempname fq fcrit fqa
-        scalar `fq' = abs(`o_est' / `o_se') / sqrt(`o_dof')
+        scalar `fq' = `q' * abs(`o_est' / `o_se') / sqrt(`o_dof')
         scalar `sm_rv_q' = 0.5 * (sqrt(`fq'^4 + 4 * `fq'^2) - `fq'^2)
         scalar `fcrit' = invttail(`o_dof' - 1, `alpha_c' / 2) / sqrt(`o_dof' - 1)
         scalar `fqa' = `fq' - `fcrit'
@@ -631,9 +674,13 @@ program define bootmakr, rclass
         if `fqa' > 0 & `fq' > 1 / `fcrit' {
             scalar `sm_rv_qa' = (`fq'^2 - `fcrit'^2) / (1 + `fq'^2)
         }
+        if `ncap' > 0 {
+            display as text "Note: at " as result `ncap' as text " of the " as result `n_kd' ///
+                as text " kd the implied R2yz.dx exceeds 1 and is set to 1, as sensemakr"
+            display as text "      for R does (sensemakr for Stata stops there). Try a lower kd and/or ky."
+        }
     }
     else {
-        quietly `smcmd'
         capture local r_yd_x = sign(e(treat_coef)) * sqrt(e(r2yd_x))
         if _rc != 0 local r_yd_x = .
         capture scalar `sm_rv_q' = e(rv_q)
@@ -653,7 +700,7 @@ program define bootmakr, rclass
     // rows of `bnds' behind the rows of the table
     local maxrow = 0
     forvalues i = 1/`n_kd' {
-        local srow`i' = cond(`weighted', `i', `brow`i'')
+        local srow`i' = cond(`closedfit', `i', `brow`i'')
         local maxrow = max(`maxrow', `srow`i'')
     }
     if `have_bnds' {
@@ -725,7 +772,7 @@ program define bootmakr, rclass
             local fitopts "`fitopts' benchvars(`bench_vars')"
         }
         if !`weighted' {
-            capture quietly bootmakr_fit `varlist' if `touse', `fitopts' smcmd(`smcmd') strict
+            capture quietly bootmakr_fit `varlist' if `touse', `fitopts' smcmd(`smcmd') `fbopts' strict
             if _rc == 0 {
                 foreach nm in est se dof scale r2d r2y r2s {
                     scalar `o_`nm'' = e(`nm')
@@ -765,7 +812,7 @@ program define bootmakr, rclass
             local fitopts "`fitopts' kd(`kd') ky(`ky')"
         }
         else {
-            local fitopts `"`fitopts' smcmd(`smcmd')"'
+            local fitopts `"`fitopts' smcmd(`smcmd') `fbopts'"'
         }
         if `weighted' {
             local fitopts `"`fitopts' wvar(`wvar')"'
@@ -1192,16 +1239,8 @@ program define bootmakr, rclass
                     as text " (implied R2dz.x reaches 1)."
             }
             if el(`nout', 1, 4) < el(`nout', 1, 3) {
-                if `weighted' {
-                    display as text "      A bound exists only below kd = " as result %4.2f el(`nout', 1, 4) ///
-                        as text ": from there the implied"
-                    display as text "      R2yz.dx exceeds 1."
-                }
-                else {
-                    display as text "      sensemakr returns a bound only below kd = " as result %4.2f el(`nout', 1, 4) ///
-                        as text ": from there"
-                    display as text "      the implied R2yz.dx exceeds 1 and it stops."
-                }
+                display as text "      From kd = " as result %4.2f el(`nout', 1, 4) ///
+                    as text " the implied R2yz.dx exceeds 1 and is set to 1."
             }
             if el(`nout', 1, 8) == 1 {
                 display as text "      Bootstrap: fewer than 10 usable replications."
@@ -1214,6 +1253,11 @@ program define bootmakr, rclass
                 display as text "      Bootstrap: too few replications have a bound at the kd where the"
                 display as text "      estimate might stop being significant."
             }
+            if el(`nout', 1, 9) < . & el(`nout', 1, 9) >= el(`nout', 1, 4) {
+                display as text "      Conventional: where the implied R2yz.dx is set to 1 the conventional"
+                display as text "      standard error is zero, and the value is the kd at which the adjusted"
+                display as text "      estimate reaches zero."
+            }
             if el(`nout', 1, 10) == 2 {
                 display as text "      Conventional: the estimate stays significant for every kd at which"
                 display as text "      the benchmark gives a bound."
@@ -1223,8 +1267,8 @@ program define bootmakr, rclass
             }
             if el(`nout', 1, 5) < . & el(`nout', 1, 6) < el(`nout', 1, 7) {
                 display as text "      At this kd " as result el(`nout', 1, 7) - el(`nout', 1, 6) as text " of " ///
-                    as result el(`nout', 1, 7) as text " replications have no bound and are left out, as in"
-                display as text "      the table."
+                    as result el(`nout', 1, 7) as text " replications have no bound (their benchmark"
+                display as text "      does not allow it) and are left out, as in the table."
             }
         }
 
@@ -1708,6 +1752,7 @@ program define bootmakr, rclass
             return scalar kd_max            = el(`nout', 1, 4)
             return scalar kd_n_used         = el(`nout', 1, 6)
             return scalar kd_n_reps         = el(`nout', 1, 7)
+            return scalar n_capped          = `ncap'
             return local breakdown_benchmark "`bench_lab'"
         }
         if `have_sec' {
@@ -1784,20 +1829,17 @@ end
 version 14.0
 mata:
 
-// Bias factor of an omitted variable k times as strong as the benchmark
-// (ky on the outcome side); missing where the bound does not exist. The
-// bound is that of Cinelli and Hazlett (2020) and, with r2s different from
-// r2d, of Wainstein and Hazlett (2026, equations 25 and 26). It does not
-// exist once the implied r2dz reaches 1 or the implied r2yz exceeds 1: at
-// the latter point sensemakr for Stata stops with an error (the R package
-// sets r2yz to 1 and goes on), and the table follows sensemakr.
-real scalar bm_bf1(real scalar r2d, real scalar r2y, real scalar r2s,
-                   real scalar k, real scalar ky, real scalar r2dz, real scalar r2yz)
+// Implied partial R2 of the omitted variable with the outcome, before it is
+// limited to 1, and with the treatment (r2dz); missing where the benchmark
+// does not allow the kd (the implied r2dz reaches 1). The bound is that of
+// Cinelli and Hazlett (2020) and, with r2s different from r2d, of Wainstein
+// and Hazlett (2026, equations 25 and 26).
+real scalar bm_raw(real scalar r2d, real scalar r2y, real scalar r2s,
+                   real scalar k, real scalar ky, real scalar r2dz)
 {
     real scalar dz, zx, raw
 
     r2dz = .
-    r2yz = .
     if (r2d >= . | r2y >= . | r2s >= . | k >= . | ky >= .) return(.)
     if (r2d < 0 | r2d >= 1 | r2y < 0 | r2y > 1 | r2s < 0 | r2s > 1 | k < 0) return(.)
     if (r2s > 0) {
@@ -1807,15 +1849,56 @@ real scalar bm_bf1(real scalar r2d, real scalar r2y, real scalar r2s,
     zx = k*(r2s*r2d)/((1 - k*r2s)*(1 - r2d))
     if (dz >= 1 | zx >= 1 | zx < 0) return(.)
     raw = ((sqrt(ky) + sqrt(zx))/sqrt(1 - zx))^2*(r2y/(1 - r2y))
-    if (raw >= . | raw > 1) return(.)
+    if (raw >= .) raw = maxdouble()
+    r2dz = dz
+    return(raw)
+}
+
+// Bias factor of an omitted variable k times as strong as the benchmark
+// (ky on the outcome side); missing where the benchmark does not allow the
+// kd. Where the implied r2yz exceeds 1 it is set to 1, as sensemakr for R
+// does (sensemakr for Stata stops there); bootmakr_fit does the same in the
+// table.
+real scalar bm_bf1(real scalar r2d, real scalar r2y, real scalar r2s,
+                   real scalar k, real scalar ky, real scalar r2dz, real scalar r2yz)
+{
+    real scalar dz, raw
+
+    r2dz = .
+    r2yz = .
+    raw = bm_raw(r2d, r2y, r2s, k, ky, dz)
+    if (raw >= .) return(.)
+    if (raw > 1) raw = 1
     r2dz = dz
     r2yz = raw
     return(sqrt(raw*dz/(1 - dz)))
 }
 
+// kd from which the implied r2yz exceeds 1 and is set to 1; `lim' if that
+// does not happen below the limit, missing if there is no bound at all.
+// `last' is the kd bm_lim1() returns as the last one with a bound.
+real scalar bm_capk(real scalar r2d, real scalar r2y, real scalar r2s,
+                    real scalar lim, real scalar last)
+{
+    real scalar lo, hi, mid, a, i
+
+    if (last >= .) return(.)
+    if (bm_raw(r2d, r2y, r2s, last, last, a) <= 1) return(lim)
+    lo = 0
+    hi = last
+    for (i = 1; i <= 2000; i++) {
+        mid = (lo + hi)/2
+        if (mid <= lo | mid >= hi) break
+        if (bm_raw(r2d, r2y, r2s, mid, mid, a) <= 1) lo = mid
+        else hi = mid
+    }
+    return(hi)
+}
+
 // Largest kd with a bound: the bound exists below the value returned and
 // not at or above it (missing: no limit). `last' is a kd at which the bound
-// still exists, as close to the limit as doubles allow.
+// still exists, as close to the limit as doubles allow. Since the implied
+// r2yz is limited to 1, this is the kd at which the implied r2dz reaches 1.
 real scalar bm_lim1(real scalar r2d, real scalar r2y, real scalar r2s, real scalar last)
 {
     real scalar limd, lo, hi, mid, a, b, i
@@ -1913,8 +1996,9 @@ real scalar bm_rv_boot(real colvector E0, real colvector S0, real scalar alpha, 
 // the p-value of the table, taken over the replications that have a bound
 // at that kd, is at least alpha. The p-value changes only where a
 // replication's adjusted estimate crosses zero or where a replication
-// reaches its own limit and drops out, so the search over those points is
-// exact. Returns (kd, replications used at that kd, usable replications,
+// reaches its own limit (implied r2dz at 1) and drops out, so the search
+// over those points is exact. This is .breakdown_percentile() of the R
+// package. Returns (kd, replications used at that kd, usable replications,
 // code): code 0 found, 1 fewer than 10 usable replications, 2 significant
 // for every kd below klimit, 3 fewer than 10 replications with a bound at
 // the kd in question.
@@ -1966,9 +2050,13 @@ real rowvector bm_breakdown(real colvector E0, real colvector S0, real colvector
 // sensemakr for Stata judges it: adjusted standard error
 // sqrt((1 - r2yz) / (1 - r2dz)) * se * sqrt(dof / (dof - 1)), and a t
 // critical value with dof - 1 degrees of freedom (the regression that
-// includes the omitted variable has one fewer). sensemakr for R takes dof
-// degrees of freedom here, and so does bootmakr for R; the two breakdown
-// values differ in the sixth or seventh digit.
+// includes the omitted variable has one fewer). bootmakr for R does the
+// same; the interval sensemakr for R prints takes dof degrees of freedom.
+// Where r2yz is set to 1 the adjusted standard error is zero: the estimate
+// then counts as significant until it has reached zero (at or beyond zero,
+// not exactly zero, which would be an accident of rounding), as in the R
+// package. The search below ends at the kd at which the adjusted estimate
+// reaches zero, so in that case this kd is returned.
 real scalar bm_hconv(real scalar k, real scalar e, real scalar s, real scalar dof,
                      real scalar r2d, real scalar r2y, real scalar r2s, real scalar tcrit)
 {
@@ -1978,7 +2066,7 @@ real scalar bm_hconv(real scalar k, real scalar e, real scalar s, real scalar do
     if (bf >= .) return(.)
     a = abs(e) - s*bf
     se = sqrt((1 - yz)/(1 - dz))*s/sqrt(dof)*sqrt(dof/(dof - 1))
-    if (se >= . | se <= 0) return(a == 0 ? -tcrit : maxdouble())
+    if (se >= . | se <= 0) return(a <= 0 ? -tcrit : maxdouble())
     return(abs(a)/se - tcrit)
 }
 
@@ -1996,13 +2084,18 @@ real scalar bm_bd_conv(real scalar e, real scalar s, real scalar dof, real scala
     code = 9
     if (e >= . | s >= . | dof >= . | dof < 3 | last >= .) return(.)
     upper = bm_cross1(e, s, r2d, r2y, r2s, last)
-    if (upper >= .) upper = last
+    if (upper >= .) {
+        code = 2
+        return(.)
+    }
     tcrit = invttail(dof - 1, alpha/2)
     n = 401
     by = upper/(n - 1)
     kprev = 0
     for (i = 1; i <= n; i++) {
-        k = (i - 1)*by
+        // the last point is `upper' itself, where the adjusted estimate is
+        // zero (R's seq() ends there too)
+        k = (i == n ? upper : (i - 1)*by)
         h = bm_hconv(k, e, s, dof, r2d, r2y, r2s, tcrit)
         if (h >= .) {
             code = 3
@@ -2032,7 +2125,7 @@ real scalar bm_bd_conv(real scalar e, real scalar s, real scalar dof, real scala
 // r2d, r2y and r2s of the original fit; the replications are the data in
 // memory. Leaves in the Stata matrix `outname'
 //   1 bootstrap robustness value    2 replications behind it
-//   3 largest kd (r2dz reaches 1)   4 largest kd with a bound
+//   3 largest kd (r2dz reaches 1)   4 kd from which r2yz is set to 1
 //   5 breakdown kd, bootstrap       6 replications with a bound at that kd
 //   7 usable replications           8 code of bm_breakdown()
 //   9 breakdown kd, conventional   10 code of bm_bd_conv()
@@ -2074,7 +2167,7 @@ void bm_compute(string scalar snames, real scalar alpha, real scalar dobench,
         Z = (hassemi ? st_data(., "r2dxj_x_semi_bs_1") : D)
         lim = bm_lim1(od, oy, oz, last)
         out[3] = (oz > 0 ? (1 - od)/oz : .)
-        out[4] = lim
+        out[4] = bm_capk(od, oy, oz, lim, last)
         bd = bm_breakdown(E, S, D, Y, Z, alpha, lim)
         out[5] = bd[1]; out[6] = bd[2]; out[7] = bd[3]; out[8] = bd[4]
         out[9] = bm_bd_conv(oe, os, odof, od, oy, oz, alpha, last, code)
